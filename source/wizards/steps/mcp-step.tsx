@@ -1,9 +1,10 @@
 import {Box, Text, useInput} from 'ink';
 import {Tab, Tabs} from 'ink-tab';
 import {useEffect, useState} from 'react';
-import TextInput, {isBackspaceKey, useRawInput} from '@/components/text-input';
+import TextInput from '@/components/text-input';
 import {StyledSelectInput} from '@/components/ui/styled-select-input';
 import {getColors} from '@/config/index';
+import {usePaste} from '@/hooks/usePaste';
 import {useResponsiveTerminal} from '@/hooks/useTerminalWidth';
 import {
 	MCP_TEMPLATES,
@@ -11,6 +12,7 @@ import {
 	type McpTemplate,
 	resolveMcpTemplateId,
 } from '../templates/mcp-templates';
+import {useWizardEscape} from '../wizard-escape';
 import {useListLimit} from './use-list-limit';
 import {useWizardForm} from './use-wizard-form';
 
@@ -118,6 +120,15 @@ export function McpStep({
 	const [editingServerName, setEditingServerName] = useState<string | null>(
 		() => findServerName(existingServers, initialEditName),
 	);
+	const activeField =
+		mode === 'field-input'
+			? selectedTemplate?.fields[currentFieldIndex]
+			: undefined;
+	const isMultilineActive = MULTILINE_FIELDS.has(activeField?.name ?? '');
+	useWizardEscape(
+		activeField ? (isMultilineActive ? 'Submit field' : 'Back') : null,
+	);
+	usePaste(text => setMultilineBuffer(prev => prev + text), isMultilineActive);
 	const [activeTab, setActiveTab] = useState<'local' | 'remote'>('local');
 
 	const serverCount = Object.keys(servers).length;
@@ -401,8 +412,6 @@ export function McpStep({
 		})),
 	];
 
-	const rawInputRef = useRawInput();
-
 	// Handle keyboard navigation
 	useInput((input, key) => {
 		// Handle Shift+Tab for going back (but not regular Tab, let Tabs component handle it)
@@ -470,10 +479,7 @@ export function McpStep({
 				} else if (key.escape) {
 					// Submit multiline input on Escape
 					handleFieldSubmit();
-				} else if (isBackspaceKey(key, rawInputRef.current)) {
-					// Backspace, told apart from forward Delete the same way
-					// TextInput does. The buffer has no cursor - typing always
-					// appends - so forward Delete has nothing after it to remove.
+				} else if (key.backspace) {
 					setMultilineBuffer(prev => prev.slice(0, -1));
 				} else if (!key.ctrl && !key.meta && input) {
 					setMultilineBuffer(prev => prev + input);

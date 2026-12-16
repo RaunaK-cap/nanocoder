@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {access, lstat, writeFile} from 'node:fs/promises';
+import {access, lstat, realpath} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import React from 'react';
 import {getColors} from '@/config/index';
@@ -10,7 +10,10 @@ import {
 import {getSafeSessionCwd} from '@/services/session-cwd';
 import {EditRecoveryError} from '@/tools/file-ops/edit-recovery';
 import {fitEditToLineEndings} from '@/tools/file-ops/line-endings';
-import {replaceFirstLiteral} from '@/tools/file-ops/literal-replace';
+import {
+	countLiteralOccurrences,
+	replaceFirstLiteral,
+} from '@/tools/file-ops/literal-replace';
 import {
 	validateEditableEncoding,
 	validateEditableFormat,
@@ -18,23 +21,27 @@ import {
 } from '@/tools/file-ops/path-validators';
 import {
 	forgetReadContent,
+	forgetVisibilityReceipt,
 	getLineNumbersForText,
 	hasSeenFile,
 	hasVisibleLines,
 	markFileSeen,
+	matchesFileSnapshot,
 	recordEditVisibility,
+	rememberFileSnapshot,
 } from '@/tools/runtime/read-tracker';
 import {createFileToolApproval} from '@/tools/runtime/tool-approval';
 import type {NanocoderToolExport} from '@/types/core';
 import {jsonSchema, tool} from '@/types/core';
 import {formatError} from '@/utils/error-formatter';
+import {atomicWriteUserFile} from '@/utils/fs/atomic-write';
 import {getCachedFileContent, invalidateCache} from '@/utils/fs/file-cache';
 import {
 	closeDiffInVSCode,
 	isVSCodeConnected,
 	sendFileChangeToVSCode,
 } from '@/vscode/index';
-
+import {matchesCurrentFileContent} from './file-snapshot';
 import {formatStringReplacePreview} from './string-replace-preview';
 
 interface StringReplaceArgs {
@@ -45,6 +52,13 @@ interface StringReplaceArgs {
 }
 
 const STRING_REPLACE_CONTEXT_LINES = 20;
+
+// The schema marks new_str as required, but a model can still send a call
+// without it. Without this check, `undefined` reaches the replacement and the
+// literal text "undefined" is written into the file. An empty string is valid:
+// it deletes old_str.
+const NEW_STR_REQUIRED_ERROR =
+	'new_str is required and must be a string. Use an empty string ("") to delete text.';
 
 function formatUpdatedFileContext(
 	content: string,
@@ -89,6 +103,12 @@ const executeStringReplace = async (
 		);
 	}
 
+	// Checked again here (not only in the validator) so the file is never
+	// written when execute is reached without validation.
+	if (typeof args.new_str !== 'string') {
+		throw new Error(NEW_STR_REQUIRED_ERROR);
+	}
+
 	const formatResult = validateEditableFormat(path);
 	if (!formatResult.valid) {
 		throw new Error(formatResult.error);
@@ -101,13 +121,15 @@ const executeStringReplace = async (
 		throw new Error(encodingResult.error);
 	}
 	const fileContent = cached.content;
+	const hadMatchingSnapshot =
+		matchesFileSnapshot(absPath, fileContent) === true;
 	const {oldStr: old_str, newStr: new_str} = fitEditToLineEndings(
 		fileContent,
 		args.old_str,
 		args.new_str,
 	);
 
-	const occurrences = fileContent.split(old_str).length - 1;
+	const occurrences = countLiteralOccurrences(fileContent, old_str);
 
 	if (occurrences === 0) {
 		throw new EditRecoveryError(
@@ -132,7 +154,35 @@ const executeStringReplace = async (
 	);
 	const firewallWarning = enforceFirewall(firewallResult);
 
-	await writeFile(absPath, newContent, 'utf-8');
+	const expectedTargetPath = await realpath(absPath);
+	const staleFileError = () =>
+		new Error(
+			`File "${path}" changed since it was read. Re-read it before editing.`,
+		);
+	if (
+		!(await matchesCurrentFileContent(absPath, fileContent, expectedTargetPath))
+	) {
+		invalidateCache(absPath);
+		forgetReadContent(absPath);
+		forgetVisibilityReceipt(absPath);
+		throw staleFileError();
+	}
+
+	await atomicWriteUserFile(absPath, newContent, async targetPath => {
+		if (
+			targetPath !== expectedTargetPath ||
+			!(await matchesCurrentFileContent(
+				absPath,
+				fileContent,
+				expectedTargetPath,
+			))
+		) {
+			invalidateCache(absPath);
+			forgetReadContent(absPath);
+			forgetVisibilityReceipt(absPath);
+			throw staleFileError();
+		}
+	});
 	invalidateCache(absPath);
 	// The model now knows the file's current contents, so a follow-up edit is
 	// not blind.
@@ -143,6 +193,7 @@ const executeStringReplace = async (
 	// rest of what the agent had read forward instead of forgetting it.
 	try {
 		const stats = await lstat(absPath);
+		if (hadMatchingSnapshot) rememberFileSnapshot(absPath, newContent);
 		const editStart = fileContent
 			.slice(0, fileContent.indexOf(old_str))
 			.split('\n').length;
@@ -152,6 +203,7 @@ const executeStringReplace = async (
 			editStart,
 			old_str.split('\n').length,
 			new_str.split('\n').length,
+			newContent,
 		);
 	} catch {
 		// If stat fails, fall back to file-level tracking only
@@ -228,7 +280,7 @@ const stringReplaceFormatter = async (
 			const fileContent = cached.content;
 			const fitted = fitEditToLineEndings(fileContent, old_str, new_str);
 
-			const occurrences = fileContent.split(fitted.oldStr).length - 1;
+			const occurrences = countLiteralOccurrences(fileContent, fitted.oldStr);
 			if (occurrences === 1) {
 				const newContent = replaceFirstLiteral(
 					fileContent,
@@ -299,6 +351,10 @@ const stringReplaceValidator = async (
 		};
 	}
 
+	if (typeof args.new_str !== 'string') {
+		return {valid: false, error: NEW_STR_REQUIRED_ERROR};
+	}
+
 	// Read-before-edit: refuse to edit a file the model has not actually seen
 	// this session. Editing blind is the dominant source of mismatched old_str
 	// on small models; forcing a Read first makes old_str match exactly.
@@ -315,7 +371,7 @@ const stringReplaceValidator = async (
 		if (!encodingResult.valid) return encodingResult;
 		const fileContent = cached.content;
 		const {oldStr} = fitEditToLineEndings(fileContent, old_str, args.new_str);
-		const occurrences = fileContent.split(oldStr).length - 1;
+		const occurrences = countLiteralOccurrences(fileContent, oldStr);
 
 		if (occurrences === 0) {
 			return {

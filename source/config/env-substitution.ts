@@ -1,16 +1,18 @@
 import {notifyError} from '@/utils/message-queue-core';
 
+// `$$`, `${VAR}`, `${VAR:-default}` and `$VAR`, in that order. Exported so the
+// credential scanner reads references exactly as they are expanded.
+export const ENV_REFERENCE_PATTERN =
+	/\$\$|\$\{([A-Z_][A-Z0-9_]*)(?::-(.*?))?\}|\$([A-Z_][A-Z0-9_]*)/g;
+
 // Expand environment variable references in a string
 function expandEnvVar(str: string): string {
 	if (typeof str !== 'string') {
 		return str;
 	}
 
-	const regex =
-		/\$\$|\$\{([A-Z_][A-Z0-9_]*)(?::-(.*?))?\}|\$([A-Z_][A-Z0-9_]*)/g;
-
 	return str.replace(
-		regex,
+		ENV_REFERENCE_PATTERN,
 		(
 			match: string,
 			bracedVarName: string | undefined,
@@ -26,12 +28,14 @@ function expandEnvVar(str: string): string {
 
 			const envValue = process.env[varName];
 
-			if (envValue !== undefined) {
-				return envValue;
+			// Like the shell's `${VAR:-default}`, the default applies when VAR is
+			// unset or empty. Bare `$VAR` and `${VAR}` keep an empty value.
+			if (defaultValue !== undefined && !envValue) {
+				return defaultValue.replace(/\$\$/g, '$');
 			}
 
-			if (defaultValue !== undefined) {
-				return defaultValue.replace(/\$\$/g, '$');
+			if (envValue !== undefined) {
+				return envValue;
 			}
 
 			notifyError(

@@ -10,6 +10,8 @@ interface MockConfig {
 	customTools?: Record<string, {source: 'personal' | 'project'}>;
 	ownerSkills?: Record<string, string>;
 	mcpTools?: Record<string, string>;
+	unavailableMcpTools?: string[];
+	catalogUnloaded?: Array<{name: string; serverName: string}>;
 }
 
 function createMockToolManager(config: MockConfig): ToolManager {
@@ -26,6 +28,11 @@ function createMockToolManager(config: MockConfig): ToolManager {
 			config.mcpTools && name in config.mcpTools
 				? {isMCPTool: true, serverName: config.mcpTools[name]}
 				: {isMCPTool: false},
+		isUnavailableMcpTool: (name: string) =>
+			config.unavailableMcpTools?.includes(name) ?? false,
+		getMcpCatalog: () => ({
+			getVisibleUnloaded: () => config.catalogUnloaded ?? [],
+		}),
 	} as unknown as ToolManager;
 }
 
@@ -93,8 +100,33 @@ test.serial('groupTools - MCP tools land in mcp group with server name', t => {
 	const r = groupTools(tm);
 
 	t.is(r.mcp.length, 1);
-	t.deepEqual(r.mcp[0], {name: 'my_mcp_tool', server: 'my-server'});
+	t.deepEqual(r.mcp[0], {
+		name: 'my_mcp_tool',
+		server: 'my-server',
+		unavailable: false,
+	});
 });
+
+test.serial(
+	'groupTools - a tool whose MCP server is unhealthy is still listed, marked unavailable',
+	t => {
+		// Tools stay registered through an outage so the request's tool schemas
+		// are not rewritten (#1574). /tools therefore has to say the tool cannot
+		// be used, rather than listing it as though the server were fine.
+		const tm = createMockToolManager({
+			toolNames: ['reachable_tool', 'dead_tool'],
+			mcpTools: {reachable_tool: 'up-server', dead_tool: 'down-server'},
+			unavailableMcpTools: ['dead_tool'],
+		});
+		const r = groupTools(tm);
+
+		t.is(r.mcp.length, 2);
+		t.true(r.mcp.some(x => x.name === 'dead_tool' && x.unavailable === true));
+		t.true(
+			r.mcp.some(x => x.name === 'reachable_tool' && x.unavailable === false),
+		);
+	},
+);
 
 test.serial(
 	'groupTools - bundle tool whose owner skill is missing falls back to project source',
@@ -148,5 +180,32 @@ test.serial(
 		t.true(r.custom.some(x => x.name === 'k8s_pods' && x.ownerSkill === 'k8s'));
 		t.is(r.mcp.length, 1);
 		t.is(r.mcp[0].server, 'docs');
+	},
+);
+
+test.serial(
+	'groupTools - MCP tools waiting in the on-demand catalog are listed',
+	t => {
+		const tm = createMockToolManager({
+			toolNames: ['read_file', 'loaded_tool'],
+			mcpTools: {loaded_tool: 'srv'},
+			catalogUnloaded: [
+				{name: 'lazy_tool', serverName: 'srv'},
+				{name: 'loaded_tool', serverName: 'srv'},
+			],
+			unavailableMcpTools: ['lazy_tool'],
+		});
+		const r = groupTools(tm);
+
+		t.deepEqual(r.builtin, ['read_file']);
+		t.deepEqual(r.mcp, [
+			{
+				name: 'lazy_tool',
+				server: 'srv',
+				unavailable: true,
+				onDemand: true,
+			},
+			{name: 'loaded_tool', server: 'srv', unavailable: false},
+		]);
 	},
 );

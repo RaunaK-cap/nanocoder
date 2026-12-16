@@ -64,6 +64,7 @@ import {
 	buildProviderOptions,
 	isPromptCachingEnabled,
 } from './provider-options.js';
+import {createStreamYielder, StreamFramer} from './stream-frames.js';
 import {
 	createOnStepFinishHandler,
 	createPrepareStepHandler,
@@ -138,6 +139,7 @@ export async function handleChat(
 	const errorContext = {
 		providerName: providerConfig.name,
 		baseUrl: providerConfig.config.baseURL,
+		sdkProvider: providerConfig.sdkProvider,
 	};
 	// Check if already aborted before starting
 	if (signal?.aborted) {
@@ -317,11 +319,13 @@ export async function handleChat(
 			// Provider-specific request extras (Codex Responses API fields,
 			// OpenRouter provider routing / reasoning / transforms / fallback
 			// models). buildProviderOptions returns undefined when nothing
-			// applies, so the SDK call site doesn't see an empty object.
+			// applies, so the SDK call site doesn't see an empty object. It gets
+			// the scrubbed prompt: Codex sends it as `instructions`.
 			const providerOptions = buildProviderOptions(
 				providerConfig,
-				systemContent,
+				finalSystemContent,
 				modeOverrides?.modelParameters,
+				currentModel,
 			);
 
 			// Resolved out here, not inside the `modelParameters` spread below,
@@ -338,9 +342,14 @@ export async function handleChat(
 				modeOverrides?.modelParameters?.maxTokens ??
 				providerConfig.maxOutputTokens;
 
+			// Codex gets the system prompt as `instructions` (see
+			// buildProviderOptions); a `system` here would put it in the
+			// Responses input a second time.
+			const sendsInstructions = providerConfig.sdkProvider === 'chatgpt-codex';
+
 			const result = streamText({
 				model,
-				...(finalSystemContent && !promptCaching
+				...(finalSystemContent && !promptCaching && !sendsInstructions
 					? {system: finalSystemContent}
 					: {}),
 				...(promptCaching ? {allowSystemInMessages: true} : {}),
@@ -403,88 +412,66 @@ export async function handleChat(
 				}),
 			});
 
-			// Stream tokens to the UI in batched chunks to avoid excessive
-			// React/Ink re-renders that cause terminal flickering.
-			const FLUSH_INTERVAL_MS = 150;
-			let tokenBuffer = '';
-			let flushTimer: ReturnType<typeof setTimeout> | null = null;
-			// Which callback the buffered run belongs to. Derived from the delta
-			// that filled the buffer, never from the start/end markers around it —
-			// providers disagree on those (the Responses API defers reasoning-end
-			// until the reasoning item completes, openai-compatible reopens
-			// reasoning without closing text, and some emit deltas with no start
-			// at all), so routing on them puts reasoning on the text callback.
-			let isReasoning = false;
+			// Tokens reach the UI in frames rather than one render per token, and
+			// the loop reading the stream is time-sliced, so neither rendering
+			// nor a backlog of buffered chunks starves input and paints.
+			let flushingOnAbort = false;
+			const frames = new StreamFramer({
+				onText: text => {
+					if (!signal?.aborted || flushingOnAbort) callbacks.onToken?.(text);
+				},
+				onReasoning: text => {
+					if (!signal?.aborted || flushingOnAbort)
+						callbacks.onReasoningToken?.(text);
+				},
+			});
+			const flushOnAbort = () => {
+				flushingOnAbort = true;
+				try {
+					frames.flush();
+				} finally {
+					flushingOnAbort = false;
+				}
+			};
+			signal?.addEventListener('abort', flushOnAbort, {once: true});
+			const yieldIfDue = createStreamYielder();
 
-			const flushBuffer = () => {
-				if (tokenBuffer) {
-					if (isReasoning) {
-						callbacks.onReasoningToken?.(tokenBuffer);
-					} else {
-						callbacks.onToken?.(tokenBuffer);
+			try {
+				for await (const chunk of result.fullStream) {
+					if (signal?.aborted) break;
+					switch (chunk.type) {
+						// The delta type is the source of truth for routing (see
+						// StreamFramer.push).
+						case 'reasoning-delta':
+							accumulatedReasoning += chunk.text;
+							frames.push('reasoning', chunk.text);
+							break;
+						case 'text-delta':
+							accumulatedText += chunk.text;
+							frames.push('text', chunk.text);
+							break;
+
+						// Pure flush points: they end a batch so each part reaches the UI
+						// as its own chunk, but they never decide where the next one goes.
+						case 'reasoning-start':
+						case 'text-start':
+						case 'reasoning-end':
+						case 'text-end':
+							frames.flush();
+							break;
 					}
-					tokenBuffer = '';
+					await yieldIfDue();
 				}
-				flushTimer = null;
-			};
-
-			const flushPending = () => {
-				if (flushTimer) {
-					clearTimeout(flushTimer);
-				}
-				flushBuffer();
-			};
-
-			let lastYield = Date.now();
-			for await (const chunk of result.fullStream) {
-				switch (chunk.type) {
-					// The delta type is the source of truth for routing: switching
-					// streams flushes what the previous one buffered before the flag
-					// moves, so a batch always leaves on the callback it was filled for.
-					case 'reasoning-delta':
-						if (!isReasoning) {
-							flushPending();
-							isReasoning = true;
-						}
-						accumulatedReasoning += chunk.text;
-						tokenBuffer += chunk.text;
-						if (!flushTimer) {
-							flushTimer = setTimeout(flushBuffer, FLUSH_INTERVAL_MS);
-						}
-						break;
-					case 'text-delta':
-						if (isReasoning) {
-							flushPending();
-							isReasoning = false;
-						}
-						accumulatedText += chunk.text;
-						tokenBuffer += chunk.text;
-						if (!flushTimer) {
-							flushTimer = setTimeout(flushBuffer, FLUSH_INTERVAL_MS);
-						}
-						break;
-
-					// Pure flush points: they end a batch so each part reaches the UI
-					// as its own chunk, but they never decide where the next one goes.
-					case 'reasoning-start':
-					case 'text-start':
-					case 'reasoning-end':
-					case 'text-end':
-						flushPending();
-						break;
-				}
-				// Periodically yield to the event loop so timers and Ink renders
-				// can run during long streaming responses (e.g. subagent execution)
-				const now = Date.now();
-				if (now - lastYield >= 200) {
-					lastYield = now;
-					await new Promise<void>(resolve => setTimeout(resolve, 0));
+			} finally {
+				signal?.removeEventListener('abort', flushOnAbort);
+				if (signal?.aborted) {
+					frames.discard();
+				} else {
+					// Preserve buffered output when a stream fails without being
+					// cancelled, even if it never sent a matching end marker.
+					frames.flush();
 				}
 			}
-
-			// Safety net: flush any tokens still buffered if the stream ended
-			// without emitting a matching text-end / reasoning-end event.
-			flushPending();
 
 			// After streaming completes, collect final results.
 			// `result.usage` is the FINAL step's usage (not `totalUsage`, which

@@ -1,17 +1,14 @@
+import {auth} from '@modelcontextprotocol/sdk/client/auth.js';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import {WebSocketClientTransport} from '@modelcontextprotocol/sdk/client/websocket.js';
-import {formatError} from '@/utils/error-formatter';
-
-// Union type for all supported client transports
-type ClientTransport =
-	| StdioClientTransport
-	| WebSocketClientTransport
-	| StreamableHTTPClientTransport;
-
+import {
+	DEFAULT_REQUEST_TIMEOUT_MSEC,
+	type RequestOptions,
+} from '@modelcontextprotocol/sdk/shared/protocol.js';
+import {ErrorCode, McpError} from '@modelcontextprotocol/sdk/types.js';
 import type {
 	AISDKCoreTool,
+	MCPFailedServer,
 	MCPHealthChange,
 	MCPHealthStatus,
 	MCPInitResult,
@@ -24,6 +21,7 @@ import type {
 	StructuredToolOutput,
 	Tool,
 } from '@/types/index';
+import {formatError} from '@/utils/error-formatter';
 import {
 	generateCorrelationId,
 	getLogger,
@@ -35,11 +33,18 @@ import {
 	startMetrics,
 } from '@/utils/logging/performance.js';
 import {getSafeMemory} from '@/utils/logging/safe-process.js';
+import {truncateText} from '@/utils/truncate-text';
+import {redactUrlsInText} from '@/utils/url-utils';
 import {
 	type HealthTimers,
 	type LifecycleTransport,
 	MCPHealthMonitor,
 } from './health-monitor.js';
+import {
+	isAuthRequiredError,
+	MCPAuthRequiredError,
+	MCPOAuthProvider,
+} from './oauth-provider.js';
 import {
 	buildToolMapping,
 	findToolNameConflicts,
@@ -60,7 +65,34 @@ import {
 } from './tool-adapter.js';
 import {createMCPToolApproval, isToolAutoApproved} from './tool-approval.js';
 import {formatToolResultContent} from './tool-result-format.js';
-import {TransportFactory} from './transport-factory.js';
+import {type ClientTransport, TransportFactory} from './transport-factory.js';
+
+/** The longest delay Node's setTimeout accepts (about 24.8 days). */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * The SDK's list methods return one page each. Follow `nextCursor` until the
+ * server stops sending one, or repeats one it already sent.
+ */
+async function listAllPages<T>(
+	fetchPage: (
+		params: {cursor: string} | undefined,
+	) => Promise<{items: T[]; nextCursor?: string}>,
+): Promise<T[]> {
+	const items: T[] = [];
+	const seen = new Set<string>();
+	let params: {cursor: string} | undefined;
+	for (;;) {
+		const page = await fetchPage(params);
+		items.push(...page.items);
+		const cursor = page.nextCursor;
+		if (cursor === undefined || seen.has(cursor)) return items;
+		seen.add(cursor);
+		params = {cursor};
+	}
+}
+
+const MAX_FAILED_SERVER_ERROR_LENGTH = 200;
 
 export class MCPClient {
 	private clients: Map<string, Client> = new Map();
@@ -84,6 +116,21 @@ export class MCPClient {
 	 * down the connection it just made instead of resurrecting the server.
 	 */
 	private lifecycleEpoch = 0;
+	/**
+	 * HTTP servers whose last connection attempt failed because the server
+	 * demands an OAuth login the user has not completed yet. Keyed by server
+	 * name; the value is the normalized config so `/mcp login <name>` can find
+	 * the URL even though the server is not connected.
+	 */
+	private authRequired: Map<string, MCPServer> = new Map();
+	/** Servers whose startup connection failed, so `/mcp` can say why. */
+	private failedServers: Map<string, MCPFailedServer> = new Map();
+	/**
+	 * Every server a connection was attempted for, connected or not, keyed by
+	 * name. Lets `/mcp login <name>` recover a configured server whose first
+	 * connection failed for a reason other than authentication.
+	 */
+	private configuredServers: Map<string, MCPServer> = new Map();
 	private logger = getLogger();
 	/** Health status, pings and reconnect backoff for every server. */
 	private readonly healthMonitor: MCPHealthMonitor;
@@ -156,19 +203,23 @@ export class MCPClient {
 		client: Client,
 	): Promise<number> {
 		// Re-discover tools from this server
-		const toolsResult = await client.listTools();
-		const tools: MCPTool[] = toolsResult.tools.map(tool =>
-			toMCPTool(tool, serverName),
-		);
+		const sdkTools = await listAllPages(async cursor => {
+			const page = await client.listTools(cursor);
+			return {items: page.tools, nextCursor: page.nextCursor};
+		});
+		const tools: MCPTool[] = sdkTools.map(tool => toMCPTool(tool, serverName));
 		this.serverTools.set(serverName, tools);
 
 		// Re-discover resources if declared
 		const capabilities = client.getServerCapabilities();
 		if (capabilities?.resources) {
 			try {
-				const resourcesResult = await client.listResources();
-				const resources: MCPResource[] = resourcesResult.resources.map(
-					resource => toMCPResource(resource, serverName),
+				const sdkResources = await listAllPages(async cursor => {
+					const page = await client.listResources(cursor);
+					return {items: page.resources, nextCursor: page.nextCursor};
+				});
+				const resources: MCPResource[] = sdkResources.map(resource =>
+					toMCPResource(resource, serverName),
 				);
 				this.serverResources.set(serverName, resources);
 			} catch (error) {
@@ -182,8 +233,11 @@ export class MCPClient {
 		// Re-discover prompts if declared
 		if (capabilities?.prompts) {
 			try {
-				const promptsResult = await client.listPrompts();
-				const prompts: MCPPrompt[] = promptsResult.prompts.map(prompt =>
+				const sdkPrompts = await listAllPages(async cursor => {
+					const page = await client.listPrompts(cursor);
+					return {items: page.prompts, nextCursor: page.nextCursor};
+				});
+				const prompts: MCPPrompt[] = sdkPrompts.map(prompt =>
 					toMCPPrompt(prompt, serverName),
 				);
 				this.serverPrompts.set(serverName, prompts);
@@ -230,6 +284,7 @@ export class MCPClient {
 		return await withNewCorrelationContext(async () => {
 			// Normalize server configuration for backward compatibility
 			const normalizedServer = this.normalizeServerConfig(server);
+			this.configuredServers.set(normalizedServer.name, normalizedServer);
 
 			this.logger.info('Connecting to MCP server', {
 				serverName: normalizedServer.name,
@@ -259,8 +314,23 @@ export class MCPClient {
 
 			let client: Client | undefined;
 			try {
+				// Remote HTTP servers get an OAuth provider so stored tokens are
+				// sent and refreshed. It is non-interactive here: a server that
+				// needs a fresh browser login makes the connect fail with an
+				// auth-required error instead of opening a browser at startup.
+				const authProvider =
+					normalizedServer.transport === 'http' && normalizedServer.url
+						? new MCPOAuthProvider({
+								serverName: normalizedServer.name,
+								serverUrl: normalizedServer.url,
+								interactive: false,
+							})
+						: undefined;
+
 				// Create transport using the factory
-				const transport = TransportFactory.createTransport(normalizedServer);
+				const transport = TransportFactory.createTransport(normalizedServer, {
+					authProvider,
+				});
 
 				this.logger.debug('MCP transport created', {
 					serverName: normalizedServer.name,
@@ -288,9 +358,11 @@ export class MCPClient {
 				// TransportFactory) so server children can't write to the
 				// user's terminal. Drain the pipe into the logger — an
 				// unconsumed pipe would fill up and block the child.
-				if ('stderr' in transport && transport.stderr) {
+				const stderr =
+					transport instanceof StdioClientTransport ? transport.stderr : null;
+				if (stderr) {
 					const serverName = normalizedServer.name;
-					transport.stderr.on('data', (chunk: Buffer) => {
+					stderr.on('data', (chunk: Buffer) => {
 						const text = chunk.toString('utf8').trimEnd();
 						if (text) {
 							this.logger.debug(`MCP server stderr [${serverName}]`, {
@@ -309,8 +381,12 @@ export class MCPClient {
 				// List available tools from this server. Do this before registering
 				// the server so a failed tools/list doesn't leave it visible as
 				// connected — the maps are populated only once discovery succeeds.
-				const toolsResult = await client.listTools(undefined, connectOptions);
-				const tools: MCPTool[] = toolsResult.tools.map(tool =>
+				const connected = client;
+				const sdkTools = await listAllPages(async cursor => {
+					const page = await connected.listTools(cursor, connectOptions);
+					return {items: page.tools, nextCursor: page.nextCursor};
+				});
+				const tools: MCPTool[] = sdkTools.map(tool =>
 					toMCPTool(tool, normalizedServer.name),
 				);
 
@@ -325,8 +401,11 @@ export class MCPClient {
 				let resources: MCPResource[] = [];
 				if (capabilities?.resources) {
 					try {
-						const resourcesResult = await client.listResources();
-						resources = resourcesResult.resources.map(resource =>
+						const sdkResources = await listAllPages(async cursor => {
+							const page = await connected.listResources(cursor);
+							return {items: page.resources, nextCursor: page.nextCursor};
+						});
+						resources = sdkResources.map(resource =>
 							toMCPResource(resource, normalizedServer.name),
 						);
 						this.logger.debug('MCP resources discovered', {
@@ -357,8 +436,11 @@ export class MCPClient {
 				let prompts: MCPPrompt[] = [];
 				if (capabilities?.prompts) {
 					try {
-						const promptsResult = await client.listPrompts();
-						prompts = promptsResult.prompts.map(prompt =>
+						const sdkPrompts = await listAllPages(async cursor => {
+							const page = await connected.listPrompts(cursor);
+							return {items: page.prompts, nextCursor: page.nextCursor};
+						});
+						prompts = sdkPrompts.map(prompt =>
 							toMCPPrompt(prompt, normalizedServer.name),
 						);
 						this.logger.debug('MCP prompts discovered', {
@@ -400,6 +482,8 @@ export class MCPClient {
 				}
 				this.serverResources.set(normalizedServer.name, resources);
 				this.serverPrompts.set(normalizedServer.name, prompts);
+				this.authRequired.delete(normalizedServer.name);
+				this.failedServers.delete(normalizedServer.name);
 				this.healthMonitor.setStatus(normalizedServer.name, 'connected');
 				const healthInterval = normalizedServer.healthCheckInterval ?? 30_000;
 				this.healthMonitor.watch(
@@ -439,10 +523,24 @@ export class MCPClient {
 				}
 
 				const finalMetrics = endMetrics(metrics);
+
+				if (isAuthRequiredError(error)) {
+					// Not a failure of the server or the network: the user has to
+					// sign in. Remember the config so /mcp login can find the URL,
+					// and surface one consistent, actionable message.
+					this.authRequired.set(normalizedServer.name, normalizedServer);
+					this.logger.warn('MCP server requires authentication', {
+						serverName: normalizedServer.name,
+						duration: `${finalMetrics.duration.toFixed(2)}ms`,
+						correlationId,
+					});
+					throw new MCPAuthRequiredError(normalizedServer.name);
+				}
+
 				this.logger.error('Failed to connect to MCP server', {
 					serverName: normalizedServer.name,
 					transport: normalizedServer.transport,
-					error: error instanceof Error ? error.message : error,
+					error: redactUrlsInText(formatError(error)),
 					errorName: error instanceof Error ? error.name : 'Unknown',
 					duration: `${finalMetrics.duration.toFixed(2)}ms`,
 					memoryDelta: formatMemoryUsage(
@@ -503,11 +601,21 @@ export class MCPClient {
 					return result;
 				} catch (error) {
 					const normalizedServer = this.normalizeServerConfig(server);
+					const errorMessage = redactUrlsInText(formatError(error));
 					const result: MCPInitResult = {
 						serverName: normalizedServer.name,
 						success: false,
-						error: formatError(error),
+						error: errorMessage,
 					};
+					this.failedServers.set(normalizedServer.name, {
+						name: normalizedServer.name,
+						transport: normalizedServer.transport,
+						// A server that answers with junk yields a multi-page error.
+						error: truncateText(
+							errorMessage.replace(/\s+/g, ' ').trim(),
+							MAX_FAILED_SERVER_ERROR_LENGTH,
+						),
+					});
 
 					this.logger.error('MCP server connection failed in batch', {
 						serverName: normalizedServer.name,
@@ -586,8 +694,10 @@ export class MCPClient {
 		for (const [serverName, serverTools] of this.serverTools.entries()) {
 			for (const mcpTool of serverTools) {
 				const toolName = mcpTool.name;
-				nativeTools[toolName] = toNativeTool(serverName, mcpTool, input =>
-					this.callTool(toolName, input),
+				nativeTools[toolName] = toNativeTool(
+					serverName,
+					mcpTool,
+					(input, options) => this.callTool(toolName, input, options),
 				);
 			}
 		}
@@ -643,8 +753,8 @@ export class MCPClient {
 				const coreTool = nativeTools[toolName];
 
 				if (coreTool) {
-					const handler = createValidatedHandler(coreTool, args =>
-						this.callTool(toolName, args),
+					const handler = createValidatedHandler(coreTool, (args, options) =>
+						this.callTool(toolName, args, options),
 					);
 					const approval = createMCPToolApproval({
 						readOnly: mcpTool.readOnly === true,
@@ -659,6 +769,7 @@ export class MCPClient {
 						tool: coreTool,
 						handler,
 						approval,
+						externalSource: {kind: 'mcp', server: serverName},
 					});
 				}
 			}
@@ -685,6 +796,7 @@ export class MCPClient {
 	async callTool(
 		toolName: string,
 		args: Record<string, unknown>,
+		options?: {abortSignal?: AbortSignal},
 	): Promise<string | StructuredToolOutput> {
 		// First, try to find which server has this tool
 		const toolMapping = this.getToolMapping();
@@ -698,7 +810,13 @@ export class MCPClient {
 				const originalToolName = parts.slice(2).join('_');
 				const fallbackClient = this.getHealthyClient(serverName);
 				return this.healthMonitor.trackInFlight(serverName, () =>
-					this.executeToolCall(fallbackClient, originalToolName, args),
+					this.executeToolCall(
+						fallbackClient,
+						originalToolName,
+						args,
+						serverName,
+						options?.abortSignal,
+					),
 				);
 			}
 			throw new Error(`MCP tool not found: ${toolName}`);
@@ -712,14 +830,65 @@ export class MCPClient {
 		const sanitizedArgs = coerceStringArguments(toolDef, args);
 
 		return this.healthMonitor.trackInFlight(mapping.serverName, () =>
-			this.executeToolCall(client, mapping.originalName, sanitizedArgs),
+			this.executeToolCall(
+				client,
+				mapping.originalName,
+				sanitizedArgs,
+				mapping.serverName,
+				options?.abortSignal,
+			),
 		);
+	}
+
+	/** The tool-call timeout for a server, after `toolTimeout: 0` and clamping. */
+	private toolTimeoutFor(serverName: string): number {
+		const toolTimeout = this.serverConfigs.get(serverName)?.toolTimeout;
+		if (toolTimeout === undefined) return DEFAULT_REQUEST_TIMEOUT_MSEC;
+		// The SDK hands the value to setTimeout, so 0 would fire at once and
+		// anything past Node's ceiling overflows to 1ms.
+		return toolTimeout === 0
+			? MAX_TIMER_MS
+			: Math.min(toolTimeout, MAX_TIMER_MS);
+	}
+
+	private toolCallOptions(
+		serverName: string,
+		toolName: string,
+		abortSignal?: AbortSignal,
+	): RequestOptions {
+		const resetTimeoutOnProgress =
+			this.serverConfigs.get(serverName)?.resetTimeoutOnProgress ?? true;
+		return {
+			timeout: this.toolTimeoutFor(serverName),
+			resetTimeoutOnProgress,
+			...(abortSignal && {signal: abortSignal}),
+			// The SDK only asks the server for progress when a handler is set,
+			// so without one there would be nothing to reset the timer.
+			...(resetTimeoutOnProgress && {
+				onprogress: progress =>
+					this.logger.debug('MCP tool progress', {
+						serverName,
+						toolName,
+						progress: progress.progress,
+						total: progress.total,
+					}),
+			}),
+		};
+	}
+
+	/** Which limit a timed-out call hit, and the setting that changes it. */
+	private describeToolTimeout(serverName: string): string {
+		const resets =
+			this.serverConfigs.get(serverName)?.resetTimeoutOnProgress ?? true;
+		return `Tool calls on "${serverName}" time out after ${this.toolTimeoutFor(serverName)}ms without ${resets ? 'a response or progress update' : 'a response'}; set "toolTimeout" for this server in your MCP config to change it (0 means no limit).`;
 	}
 
 	private async executeToolCall(
 		client: Client,
 		toolName: string,
 		args: Record<string, unknown>,
+		serverName?: string,
+		abortSignal?: AbortSignal,
 	): Promise<string | StructuredToolOutput> {
 		const correlationId = generateCorrelationId();
 		const metrics = startMetrics();
@@ -733,10 +902,16 @@ export class MCPClient {
 			});
 
 			try {
-				const result = await client.callTool({
-					name: toolName,
-					arguments: args,
-				});
+				const requestOptions = serverName
+					? this.toolCallOptions(serverName, toolName, abortSignal)
+					: abortSignal
+						? {signal: abortSignal}
+						: undefined;
+				const result = await client.callTool(
+					{name: toolName, arguments: args},
+					undefined,
+					requestOptions,
+				);
 
 				this.logger.debug('MCP tool executed successfully', {
 					toolName,
@@ -782,10 +957,18 @@ export class MCPClient {
 
 				return output('Tool executed successfully (no output)');
 			} catch (error) {
+				const finalMetrics = endMetrics(metrics);
+				if (abortSignal?.aborted) {
+					this.logger.debug('MCP tool execution cancelled', {
+						toolName,
+						duration: `${finalMetrics.duration.toFixed(2)}ms`,
+						correlationId,
+					});
+					throw error;
+				}
+
 				const errorMessage = formatError(error);
 				const errorName = error instanceof Error ? error.name : 'Unknown';
-
-				const finalMetrics = endMetrics(metrics);
 
 				this.logger.error('MCP tool execution failed', {
 					toolName,
@@ -795,7 +978,13 @@ export class MCPClient {
 					correlationId,
 				});
 
-				throw new Error(`MCP tool execution failed: ${errorMessage}`);
+				const timedOut =
+					serverName !== undefined &&
+					error instanceof McpError &&
+					error.code === ErrorCode.RequestTimeout;
+				throw new Error(
+					`MCP tool execution failed: ${errorMessage}${timedOut ? `. ${this.describeToolTimeout(serverName)}` : ''}`,
+				);
 			}
 		}, correlationId);
 	}
@@ -1051,6 +1240,7 @@ export class MCPClient {
 		const correlationId = generateCorrelationId();
 		const serverNames = Array.from(this.clients.keys());
 		this.lifecycleEpoch++;
+		this.failedServers.clear();
 
 		if (serverNames.length === 0) {
 			this.logger.debug('No MCP servers to disconnect from');
@@ -1103,6 +1293,8 @@ export class MCPClient {
 			this.serverConfigs.clear();
 			this.healthMonitor.reset();
 			this.closing.clear();
+			this.authRequired.clear();
+			this.configuredServers.clear();
 			this.isConnected = false;
 
 			this.logger.info('MCP client disconnection completed', {
@@ -1122,6 +1314,166 @@ export class MCPClient {
 
 	getServerNames(): string[] {
 		return Array.from(this.clients.keys());
+	}
+
+	/**
+	 * Names of configured HTTP servers that could not connect because they
+	 * require an OAuth login (`/mcp login <name>`).
+	 */
+	getAuthRequiredServers(): string[] {
+		return Array.from(this.authRequired.keys());
+	}
+
+	/** Configured servers that could not connect for any other reason. */
+	getFailedServers(): MCPFailedServer[] {
+		return Array.from(this.failedServers.values()).filter(
+			({name}) => !this.clients.has(name) && !this.authRequired.has(name),
+		);
+	}
+
+	/**
+	 * Resolve a server config by name, whether it is connected, waiting for
+	 * authentication, or configured but failed to connect.
+	 */
+	private findServerConfig(serverName: string): MCPServer | undefined {
+		return (
+			this.serverConfigs.get(serverName) ??
+			this.authRequired.get(serverName) ??
+			this.configuredServers.get(serverName)
+		);
+	}
+
+	/**
+	 * Close one server's connection and tell health listeners first, while the
+	 * tool mapping is still intact, so they can unregister its tools (the same
+	 * order markServerUnhealthy uses). No-op when the server is not connected.
+	 */
+	private async dropServer(serverName: string, reason: string): Promise<void> {
+		if (!this.clients.has(serverName)) {
+			return;
+		}
+		if (this.healthMonitor.getStatus(serverName) === 'connected') {
+			this.healthMonitor.setStatus(serverName, 'unhealthy', reason);
+		}
+		await this.forgetServer(serverName);
+	}
+
+	/**
+	 * Run the interactive OAuth authorization code flow for an HTTP server and
+	 * connect to it once tokens are stored. `onAuthorizationUrl` receives the
+	 * URL the user must open (the browser is opened automatically when
+	 * possible). Resolves once the server is connected and its tools are
+	 * registered in this client.
+	 */
+	async loginToServer(
+		serverName: string,
+		options: {
+			onAuthorizationUrl?: (url: URL) => void;
+			openBrowser?: boolean;
+			signal?: AbortSignal;
+		} = {},
+	): Promise<void> {
+		const config = this.findServerConfig(serverName);
+		if (!config) {
+			throw new Error(
+				`Unknown MCP server "${serverName}". Check the server name in your agents.config.json.`,
+			);
+		}
+		if (config.transport !== 'http' || !config.url) {
+			throw new Error(
+				`MCP server "${serverName}" uses the ${config.transport} transport; OAuth login is only available for http servers.`,
+			);
+		}
+
+		const provider = new MCPOAuthProvider({
+			serverName,
+			serverUrl: config.url,
+			interactive: true,
+			onAuthorizationUrl: options.onAuthorizationUrl,
+			openBrowser: options.openBrowser,
+			forceAuthorization: true,
+		});
+
+		options.signal?.throwIfAborted();
+
+		const fetchFn: typeof fetch = (input, init) =>
+			fetch(input, {
+				...init,
+				signal: options.signal
+					? AbortSignal.any([
+							options.signal,
+							...(init?.signal ? [init.signal] : []),
+						])
+					: init?.signal,
+			});
+		await provider.startCallbackListener();
+		try {
+			const result = await auth(provider, {serverUrl: config.url, fetchFn});
+			if (result === 'REDIRECT') {
+				const authorizationCode = await provider.waitForAuthorizationCode(
+					options.signal,
+				);
+				const exchanged = await auth(provider, {
+					serverUrl: config.url,
+					fetchFn,
+					authorizationCode,
+				});
+				if (exchanged !== 'AUTHORIZED') {
+					throw new Error(
+						`Authorization server did not issue tokens for MCP server "${serverName}".`,
+					);
+				}
+			}
+		} finally {
+			provider.stopCallbackListener();
+		}
+
+		this.logger.info('MCP OAuth login completed', {serverName});
+
+		// (Re)connect with the freshly stored tokens. An existing connection is
+		// replaced.
+		await this.dropServer(serverName, 'Re-authenticating');
+		await this.connectToServer(config);
+	}
+
+	/**
+	 * Forget stored OAuth tokens for an HTTP server and disconnect from it.
+	 * The server is reported as requiring authentication afterwards.
+	 */
+	async logoutFromServer(serverName: string): Promise<void> {
+		const config = this.findServerConfig(serverName);
+		if (!config) {
+			throw new Error(`Unknown MCP server "${serverName}".`);
+		}
+		if (config.transport !== 'http' || !config.url) {
+			throw new Error(
+				`MCP server "${serverName}" uses the ${config.transport} transport; OAuth logout is only available for http servers.`,
+			);
+		}
+
+		const provider = new MCPOAuthProvider({
+			serverName,
+			serverUrl: config.url,
+		});
+		const hadCredentials =
+			provider.tokens() !== undefined ||
+			provider.clientInformation() !== undefined;
+		if (!hadCredentials) {
+			// Nothing to sign out of (e.g. a server authenticated with static
+			// `headers`). Leave its connection alone: OAuth login could not
+			// bring it back.
+			throw new Error(
+				`MCP server "${serverName}" has no stored OAuth credentials; nothing to sign out of.`,
+			);
+		}
+		await provider.invalidateCredentials('all');
+
+		await this.dropServer(serverName, 'Signed out');
+		this.authRequired.set(serverName, config);
+		this.logger.info('MCP OAuth logout completed', {
+			serverName,
+			hadCredentials,
+		});
 	}
 
 	isServerConnected(serverName: string): boolean {

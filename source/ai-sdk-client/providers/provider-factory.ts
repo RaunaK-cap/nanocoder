@@ -8,11 +8,12 @@ import type {GoogleGenerativeAIProvider} from '@ai-sdk/google';
 import type {OpenAIProvider} from '@ai-sdk/openai';
 import type {OpenAICompatibleProvider} from '@ai-sdk/openai-compatible';
 import {
-	type Agent,
+	type Dispatcher,
 	type RequestInit as UndiciRequestInit,
 	fetch as undiciFetch,
 } from 'undici';
 import {getValidCodexToken} from '@/auth/chatgpt-codex';
+import {fetchCodexModels} from '@/auth/codex-models';
 import {
 	COPILOT_HEADERS,
 	getCopilotAccessToken,
@@ -31,6 +32,39 @@ import type {AIProviderConfig} from '@/types/index';
 import {getLogger} from '@/utils/logging';
 import {isOpenRouterProvider} from './openrouter.js';
 import {isRequestyProvider} from './requesty.js';
+
+const CODEX_DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
+
+/**
+ * Models the signed-in ChatGPT account can use, as the Codex backend lists
+ * them. Empty when there is no credential or the lookup fails, so callers fall
+ * back to the configured models.
+ */
+export async function discoverCodexModels(
+	providerConfig: Pick<AIProviderConfig, 'name'> & {
+		config: {baseURL?: string};
+	},
+): Promise<string[]> {
+	const credential = loadCodexCredential(providerConfig.name);
+	if (!credential) return [];
+	try {
+		const {accessToken, accountId} = await getValidCodexToken(
+			credential,
+			tokens => {
+				updateCodexCredential(providerConfig.name, tokens);
+			},
+			undefined,
+			{reloadCredential: () => loadCodexCredential(providerConfig.name)},
+		);
+		return await fetchCodexModels({
+			baseURL: providerConfig.config.baseURL?.trim() || CODEX_DEFAULT_BASE_URL,
+			accessToken,
+			accountId,
+		});
+	} catch {
+		return [];
+	}
+}
 
 /**
  * Discriminated union pairing each underlying SDK provider with its `kind`.
@@ -121,7 +155,7 @@ export function createStreamOptionsFallbackFetch(
  * this fetch will honor the configured CA bundle — even Anthropic and Google,
  * which would otherwise use the global fetch and bypass our TLS settings.
  */
-export function createUndiciFetch(undiciAgent: Agent) {
+export function createUndiciFetch(undiciAgent: Dispatcher) {
 	return async (
 		url: string | URL | Request,
 		options?: RequestInit,
@@ -136,26 +170,33 @@ export function createUndiciFetch(undiciAgent: Agent) {
 			const decoder = new TextDecoder('utf-8');
 			const encoder = new TextEncoder();
 			let buffer = '';
+			const malformedDone = 'data:  [DONE]';
 
 			const transform = new TransformStream({
 				transform(chunk, controller) {
 					buffer += decoder.decode(chunk, {stream: true});
 
-					if (buffer.includes('data:  [DONE]')) {
-						buffer = buffer.replace(/data:\s\s\[DONE\]/g, 'data: [DONE]');
+					buffer = buffer.replaceAll(malformedDone, 'data: [DONE]');
+					// Only hold a suffix that could become the malformed marker.
+					// Complete events (including their framing) must reach the SDK
+					// even when the provider pauses before sending another chunk.
+					let tailLength = Math.min(buffer.length, malformedDone.length - 1);
+					while (
+						tailLength > 0 &&
+						!buffer.endsWith(malformedDone.slice(0, tailLength))
+					) {
+						tailLength--;
 					}
-
-					if (buffer.length > 13) {
-						const toEnqueue = buffer.slice(0, -13);
-						buffer = buffer.slice(-13);
+					const enqueueLength = buffer.length - tailLength;
+					if (enqueueLength > 0) {
+						const toEnqueue = buffer.slice(0, enqueueLength);
+						buffer = buffer.slice(enqueueLength);
 						controller.enqueue(encoder.encode(toEnqueue));
 					}
 				},
 				flush(controller) {
 					buffer += decoder.decode();
-					if (buffer.includes('data:  [DONE]')) {
-						buffer = buffer.replace(/data:\s\s\[DONE\]/g, 'data: [DONE]');
-					}
+					buffer = buffer.replaceAll(malformedDone, 'data: [DONE]');
 					if (buffer.length > 0) {
 						controller.enqueue(encoder.encode(buffer));
 					}
@@ -360,7 +401,7 @@ export function createReasoningItemNormalizer(): TransformStream<
  */
 export async function createProvider(
 	providerConfig: AIProviderConfig,
-	undiciAgent: Agent,
+	undiciAgent: Dispatcher,
 ): Promise<TaggedProvider> {
 	const logger = getLogger();
 	const {config, sdkProvider} = providerConfig;
@@ -499,18 +540,22 @@ export async function createProvider(
 			throw new Error(getCodexNoCredentialsMessage(providerConfig.name));
 		}
 
-		const baseURL =
-			config.baseURL?.trim() || 'https://chatgpt.com/backend-api/codex';
+		const baseURL = config.baseURL?.trim() || CODEX_DEFAULT_BASE_URL;
 
 		const codexFetch = async (
 			input: string | URL | Request,
 			init?: RequestInit,
 		): Promise<Response> => {
-			// Get valid token (refreshing if needed)
+			// Get valid token (refreshing if needed; re-reads from disk if
+			// another process rotated the refresh token).
 			const {accessToken, accountId} = await getValidCodexToken(
 				credential,
 				tokens => {
 					updateCodexCredential(providerConfig.name, tokens);
+				},
+				undefined,
+				{
+					reloadCredential: () => loadCodexCredential(providerConfig.name),
 				},
 			);
 

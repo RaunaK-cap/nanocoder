@@ -10,6 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {getAppDataPath} from '@/config/paths';
 import {formatError} from '@/utils/error-formatter';
+import {withExclusiveLock} from '@/utils/fs/exclusive-file-lock';
 import {notifyInfo, notifyWarning} from '@/utils/message-queue-core';
 import {isObject} from '@/utils/type-helpers';
 import {toLocalDateKey, toMonthKey} from './date-utils';
@@ -73,6 +74,22 @@ function getLegacyStatsFilePath(): string {
 function ensureAppDataDir(): void {
 	const dir = getAppDataPath();
 	fs.mkdirSync(dir, {recursive: true});
+}
+
+/** Well inside the shutdown timeout, since the exit flush waits on it too. */
+const STATS_LOCK_WAIT_MS = 2_000;
+
+/**
+ * Run a read-merge-write of the ledger while no other Nanocoder process is
+ * doing the same, so neither overwrites the other's counts.
+ */
+export async function withStatsLedgerLock<T>(
+	operation: () => Promise<T>,
+): Promise<T> {
+	ensureAppDataDir();
+	return withExclusiveLock(`${getStatsFilePath()}.lock`, operation, {
+		waitMs: STATS_LOCK_WAIT_MS,
+	});
 }
 
 export function createEmptyLedger(now = Date.now()): StatsLedger {
@@ -221,35 +238,74 @@ function readFileIfExists(filePath: string): string | null {
 	}
 }
 
-export function readStatsLedger(): StatsLedger {
+function needsSchemaMigration(parsed: unknown): boolean {
+	return (
+		isObject(parsed) &&
+		(parsed.version !== STATS_LEDGER_VERSION || !Array.isArray(parsed.monthly))
+	);
+}
+
+/** Why a stats ledger file was refused instead of read as an empty ledger. */
+export type StatsLedgerBlockedReason = 'unreadable' | 'unsupported-version';
+
+export interface StatsLedgerReadResult {
+	/** The ledger to use: the parsed file, or an empty one when blocked. */
+	ledger: StatsLedger;
+	/**
+	 * False when a file exists but could not be understood. Callers must not
+	 * write the (empty) ledger back over it — that would wipe the original.
+	 */
+	writable: boolean;
+	blockedBy?: StatsLedgerBlockedReason;
+	/** The file holding the unreadable data, so callers can back it up. */
+	sourcePath?: string;
+}
+
+/**
+ * A version beyond the supported ones means a newer Nanocoder wrote the file;
+ * unlike a parse failure, the contents may still be intact.
+ */
+function isNewerLedgerVersion(parsed: unknown): boolean {
+	if (!isObject(parsed) || parsed.version === undefined) return false;
+	const version = Number(parsed.version);
+	return Number.isInteger(version) && version > STATS_LEDGER_VERSION;
+}
+
+export function readStatsLedgerResult(): StatsLedgerReadResult {
+	const currentPath = getStatsFilePath();
+	const legacyPath = getLegacyStatsFilePath();
+
+	// Declared outside the try so the catch can report which file held the
+	// unreadable data.
+	let content: string | null;
+	let isLegacy = false;
+	let filePath = currentPath;
+
 	try {
-		const currentPath = getStatsFilePath();
-		const legacyPath = getLegacyStatsFilePath();
-
-		let content = readFileIfExists(currentPath);
-		let isLegacy = false;
-		let filePath = currentPath;
-
+		content = readFileIfExists(currentPath);
 		if (content === null) {
 			content = readFileIfExists(legacyPath);
 
-			if (content !== null) {
-				isLegacy = true;
-				filePath = legacyPath;
-			} else {
-				return createEmptyLedger();
+			if (content === null) {
+				return {ledger: createEmptyLedger(), writable: true};
 			}
+			isLegacy = true;
+			filePath = legacyPath;
 		}
 
 		const parsed = JSON.parse(content) as unknown;
+
+		if (isNewerLedgerVersion(parsed)) {
+			return {
+				ledger: createEmptyLedger(),
+				writable: false,
+				blockedBy: 'unsupported-version',
+				sourcePath: filePath,
+			};
+		}
+
 		const ledger = normalizeLedger(parsed);
-		const needsSchemaMigration =
-			isObject(parsed) &&
-			(parsed.version !== STATS_LEDGER_VERSION ||
-				!Array.isArray(parsed.monthly));
-		if (isLegacy || needsSchemaMigration) {
-			// Write the validated, current-schema ledger before removing the old
-			// filename. If writing fails, the source file remains recoverable.
+		if (isLegacy || needsSchemaMigration(parsed)) {
 			if (writeStatsLedger(ledger)) {
 				if (isLegacy) {
 					try {
@@ -269,10 +325,33 @@ export function readStatsLedger(): StatsLedger {
 				}
 			}
 		}
-		return ledger;
+		return {ledger, writable: true};
+	} catch {
+		// filePath is the file that was actually read, so the probe covers
+		// both the canonical and legacy names.
+		const sourcePath = fs.existsSync(filePath) ? filePath : undefined;
+		return blockedUnreadableResult(sourcePath);
+	}
+}
+
+export function readStatsLedger(): StatsLedger {
+	return readStatsLedgerResult().ledger;
+}
+
+/**
+ * Copy the stats ledger to `stats.json.bak` so the unreadable original stays
+ * recoverable. Callers gate this to run once per process.
+ */
+export function backupStatsLedgerFile(sourcePath: string): string | null {
+	const backupPath = `${sourcePath}.bak`;
+	try {
+		fs.copyFileSync(sourcePath, backupPath);
+		return backupPath;
 	} catch (error) {
-		notifyWarning('Failed to read stats ledger:', true, {context: {error}});
-		return createEmptyLedger();
+		notifyWarning('Failed to back up stats ledger:', true, {
+			context: {error: formatError(error)},
+		});
+		return null;
 	}
 }
 
@@ -290,6 +369,107 @@ export function writeStatsLedger(ledger: StatsLedger): boolean {
 		notifyWarning('Failed to write stats ledger:', true, {
 			context: {error: formatError(error)},
 		});
+		return false;
+	}
+}
+
+async function readFileIfExistsAsync(filePath: string): Promise<string | null> {
+	try {
+		return await fs.promises.readFile(filePath, 'utf-8');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+			return null;
+		}
+		throw error;
+	}
+}
+
+export async function readStatsLedgerAsyncResult(): Promise<StatsLedgerReadResult> {
+	const currentPath = getStatsFilePath();
+	const legacyPath = getLegacyStatsFilePath();
+
+	let content: string | null;
+	let isLegacy = false;
+	let filePath = currentPath;
+	try {
+		content = await readFileIfExistsAsync(currentPath);
+		if (content === null) {
+			content = await readFileIfExistsAsync(legacyPath);
+			isLegacy = content !== null;
+			if (isLegacy) filePath = legacyPath;
+		}
+	} catch {
+		const sourcePath = fs.existsSync(currentPath) ? currentPath : undefined;
+		return blockedUnreadableResult(sourcePath);
+	}
+
+	if (content === null) {
+		return {ledger: createEmptyLedger(), writable: true};
+	}
+
+	try {
+		const parsed = JSON.parse(content) as unknown;
+		if (isNewerLedgerVersion(parsed)) {
+			return {
+				ledger: createEmptyLedger(),
+				writable: false,
+				blockedBy: 'unsupported-version',
+				sourcePath: filePath,
+			};
+		}
+		if (isLegacy || needsSchemaMigration(parsed)) {
+			// Migrations rewrite the file; reuse the sync reader so both
+			// paths stay in lockstep.
+			return readStatsLedgerResult();
+		}
+		return {ledger: normalizeLedger(parsed), writable: true};
+	} catch {
+		const sourcePath = fs.existsSync(filePath) ? filePath : undefined;
+		return blockedUnreadableResult(sourcePath);
+	}
+}
+
+function blockedUnreadableResult(
+	sourcePath: string | undefined,
+): StatsLedgerReadResult {
+	return {
+		ledger: createEmptyLedger(),
+		writable: false,
+		blockedBy: 'unreadable',
+		...(sourcePath ? {sourcePath} : {}),
+	};
+}
+
+export async function writeStatsLedgerAsync(
+	ledger: StatsLedger,
+	shouldCommit: () => boolean = () => true,
+): Promise<boolean> {
+	const tmpPath = `${getStatsFilePath()}.${process.pid}.async.tmp`;
+
+	try {
+		await fs.promises.mkdir(getAppDataPath(), {recursive: true});
+		ledger.version = STATS_LEDGER_VERSION;
+		ledger.lastUpdated = Date.now();
+		await fs.promises.writeFile(
+			tmpPath,
+			JSON.stringify(ledger, null, 2),
+			'utf-8',
+		);
+		if (!shouldCommit()) {
+			await fs.promises.rm(tmpPath, {force: true});
+			return false;
+		}
+		await fs.promises.rename(tmpPath, getStatsFilePath());
+		if (!shouldCommit()) {
+			await fs.promises.rm(getStatsFilePath(), {force: true});
+			return false;
+		}
+		return true;
+	} catch (error) {
+		notifyWarning('Failed to write stats ledger:', true, {
+			context: {error: formatError(error)},
+		});
+		await fs.promises.rm(tmpPath, {force: true}).catch(() => undefined);
 		return false;
 	}
 }

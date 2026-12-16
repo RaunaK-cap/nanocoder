@@ -6,7 +6,8 @@
  * Atomicity: writes go to a sibling `*.tmp` file and rename in place, so a
  * partially-written lockfile is never observable.
  *
- * Stale detection: a lockfile pointing at a dead PID is reaped on first
+ * Stale detection: a lockfile pointing at a dead PID, or at an IPC endpoint
+ * nothing listens on (the PID may have been reused), is reaped on first
  * read by any caller that cares (start, status).
  *
  * See `agents/2026-05-20-skills-unification-plan.md` step 19.
@@ -14,7 +15,14 @@
 
 import {createHash, randomBytes} from 'node:crypto';
 import {existsSync, mkdirSync} from 'node:fs';
-import {readFile, rename, unlink, writeFile} from 'node:fs/promises';
+import {
+	open as openFile,
+	readFile,
+	rename,
+	unlink,
+	writeFile,
+} from 'node:fs/promises';
+import {createConnection} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join, posix} from 'node:path';
 import {ensureNanocoderGitignore} from '@/utils/fs/ensure-nanocoder-gitignore';
@@ -110,6 +118,8 @@ export async function readLockfile(
 		const parsed = JSON.parse(raw) as DaemonLock;
 		if (
 			typeof parsed.pid !== 'number' ||
+			!Number.isInteger(parsed.pid) ||
+			parsed.pid <= 0 ||
 			typeof parsed.socketPath !== 'string' ||
 			typeof parsed.startedAt !== 'number'
 		) {
@@ -133,9 +143,88 @@ export async function writeLockfile(lock: DaemonLock): Promise<void> {
 	await rename(tmp, path);
 }
 
-export async function removeLockfile(projectRoot: string): Promise<void> {
+/**
+ * Take the lockfile before the daemon does its slow startup work.
+ *
+ * `writeLockfile` replaces whatever is there, so it cannot arbitrate between
+ * two `startDaemon` calls that both read "nothing running" before either has
+ * written. `open(path, 'wx')` is the arbitration: the kernel creates the file
+ * for exactly one caller, and the loser gets EEXIST instead of a raw
+ * `listen EADDRINUSE` from the IPC server several hundred milliseconds later
+ *
+ * The file is written with an empty `socketPath` because the endpoint cannot
+ * exist yet. `claimLockfileIfLive` and `readLiveLockfile` treat that as a
+ * startup in progress, not as a stale daemon; the claimant rewrites it with
+ * the real path once the IPC server is listening.
+ *
+ * Returns false when another caller holds the claim.
+ */
+export async function claimLockfile(lock: DaemonLock): Promise<boolean> {
+	await ensureNanocoderGitignore(lock.projectRoot);
+
+	const path = getLockfilePath(lock.projectRoot);
+	mkdirSync(dirname(path), {recursive: true});
+
+	let handle: Awaited<ReturnType<typeof openFile>>;
+	try {
+		handle = await openFile(path, 'wx');
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+		throw err;
+	}
+
+	try {
+		await handle.writeFile(JSON.stringify(lock, null, 2), 'utf-8');
+	} finally {
+		await handle.close();
+	}
+	return true;
+}
+
+/**
+ * Describe the daemon that holds the claim, for the "already running" error.
+ *
+ * The claim may have been taken moments ago by a start that has not reached
+ * its IPC listen yet, so `socketPath` can still be empty. Reporting the claim
+ * as live is what stops a second start from deleting it and starting a
+ * second daemon over the socket the first is about to bind. A claim is only
+ * reaped when its PID is gone, which is the same rule `readLiveLockfile`
+ * applies to a written lockfile.
+ */
+export async function claimLockfileIfLive(
+	projectRoot: string,
+): Promise<DaemonLock | null> {
+	const lock = await readLockfile(projectRoot);
+	if (!lock) return null;
+	// A claim with no socket path yet is live as long as its process is.
+	const startingUp = lock.socketPath === '';
+	if (
+		!isProcessAlive(lock.pid) ||
+		(!startingUp && (await isIpcEndpointGone(lock.socketPath)))
+	) {
+		await removeLockfile(projectRoot, lock.pid);
+		return null;
+	}
+	return lock;
+}
+
+/**
+ * Remove the lockfile. When `expectedPid` is provided, the lockfile is only
+ * removed if its recorded PID matches, preventing an exiting daemon or stale
+ * lockfile reap from deleting a successor daemon's lockfile.
+ */
+export async function removeLockfile(
+	projectRoot: string,
+	expectedPid?: number,
+): Promise<void> {
 	const path = getLockfilePath(projectRoot);
 	try {
+		if (expectedPid !== undefined) {
+			const current = await readLockfile(projectRoot);
+			if (!current || current.pid !== expectedPid) {
+				return;
+			}
+		}
 		await unlink(path);
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
@@ -149,6 +238,10 @@ export async function removeLockfile(projectRoot: string): Promise<void> {
  * sending would have been allowed.
  */
 export function isProcessAlive(pid: number): boolean {
+	// pid 0 / negative are special to kill(2) (process group / every process).
+	if (!Number.isInteger(pid) || pid <= 0) {
+		return false;
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -161,17 +254,56 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
+ * Is the daemon's IPC endpoint gone? A recycled PID says nothing about the
+ * daemon, but the endpoint is per project. Only a missing or refused endpoint
+ * proves the lockfile is stale; a timeout or any other error is "unknown" and
+ * must not be read as "gone".
+ */
+function isIpcEndpointGone(
+	socketPath: string,
+	timeoutMs = 1000,
+): Promise<boolean> {
+	return new Promise(resolve => {
+		const socket = createConnection(socketPath);
+		const finish = (gone: boolean) => {
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(gone);
+		};
+		const timer = setTimeout(() => finish(false), timeoutMs);
+		socket.once('connect', () => finish(false));
+		socket.once('error', err => {
+			const code = (err as NodeJS.ErrnoException).code;
+			finish(code === 'ENOENT' || code === 'ECONNREFUSED');
+		});
+	});
+}
+
+/**
  * Read the lockfile and verify the daemon is actually running. Removes
  * stale lockfiles as a side effect so subsequent `daemon start` calls
  * have a clean slate.
+ *
+ * A live PID alone is not enough, because the OS reuses PIDs after a crash
+ * or reboot: the IPC endpoint must still exist too. `verifyIpc: false`
+ * checks the PID only, for callers waiting on a daemon that is shutting
+ * down (its endpoint closes before the process exits).
  */
 export async function readLiveLockfile(
 	projectRoot: string,
+	{verifyIpc = true}: {verifyIpc?: boolean} = {},
 ): Promise<DaemonLock | null> {
 	const lock = await readLockfile(projectRoot);
 	if (!lock) return null;
-	if (!isProcessAlive(lock.pid)) {
-		await removeLockfile(projectRoot);
+	// A claim with no socket path yet is a start that has not reached its IPC
+	// listen; its endpoint does not exist and must not be read as "gone".
+	// Reaping it here would delete the claim of a daemon that is starting.
+	const startingUp = lock.socketPath === '';
+	if (
+		!isProcessAlive(lock.pid) ||
+		(verifyIpc && !startingUp && (await isIpcEndpointGone(lock.socketPath)))
+	) {
+		await removeLockfile(projectRoot, lock.pid);
 		return null;
 	}
 	return lock;

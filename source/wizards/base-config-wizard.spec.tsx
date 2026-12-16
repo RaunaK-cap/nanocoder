@@ -1,8 +1,17 @@
-import {existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
-import {Box, Text} from 'ink';
+import {Box, Text, useInput} from 'ink';
 import React from 'react';
 // CRITICAL: redirect config reads to a temp dir BEFORE any @/config import.
 // BaseConfigWizard calls getColors() -> loadPreferences() directly (not
@@ -18,6 +27,7 @@ resetPreferencesCache();
 
 import {renderWithTheme} from '../test-utils/render-with-theme.js';
 import {BaseConfigWizard} from './base-config-wizard.js';
+import {useWizardEscape} from './wizard-escape.js';
 
 console.log(`\nbase-config-wizard.spec.tsx – ${React.version}`);
 
@@ -236,10 +246,17 @@ test.serial('blocks saving corrupted config', async t => {
 	);
 
 	stdin.write('\r');
-	await new Promise(r => setTimeout(r, 100));
-
-	stdin.write('\r');
+	const summaryDeadline = Date.now() + 2_000;
+	while (!lastFrame()?.includes('Configuration Summary') && Date.now() < summaryDeadline) {
+		await new Promise(r => setTimeout(r, 10));
+	}
+	t.true(lastFrame()?.includes('Configuration Summary'));
 	await new Promise(r => setTimeout(r, 50));
+	stdin.write('\r');
+	const errorDeadline = Date.now() + 2_000;
+	while (!lastFrame()?.includes('Cannot save:') && Date.now() < errorDeadline) {
+		await new Promise(r => setTimeout(r, 10));
+	}
 
 	const output = lastFrame()!;
 	t.regex(output, /Cannot save: the existing configuration file contains invalid/);
@@ -372,4 +389,191 @@ test.serial(
 	},
 );
 
+test.serial(
+	'loads a pre-existing config that starts with a UTF-8 BOM',
+	async t => {
+		const testDir = join(
+			tmpdir(),
+			`nanocoder-wizard-test-bom-${Date.now()}`,
+		);
+		mkdirSync(testDir, {recursive: true});
+		t.teardown(() => rmSync(testDir, {recursive: true, force: true}));
 
+		const configFileName = 'agents.config.json';
+		const configPath = join(testDir, configFileName);
+		writeFileSync(
+			configPath,
+			`\uFEFF${JSON.stringify({
+				providers: [{name: 'openai'}, {name: 'anthropic'}],
+			})}`,
+			'utf-8',
+		);
+
+		const receivedOnFirstRender: string[][] = [];
+
+		function ConfigureCapture({items}: {items: FakeItems}) {
+			const [captured] = React.useState(items.entries);
+			receivedOnFirstRender.push(captured);
+			return (
+				<Box flexDirection="column">
+					<Text>configure step</Text>
+					<Text>entries: {captured.join(',')}</Text>
+				</Box>
+			);
+		}
+
+		const {lastFrame, stdin} = renderWithTheme(
+			<BaseConfigWizard<FakeItems>
+				title="Title"
+				focusId="bom-wizard"
+				configFileName={configFileName}
+				initialItems={{entries: []}}
+				parseConfig={raw => ({
+					entries: (raw as {providers: {name: string}[]}).providers.map(
+						p => p.name,
+					),
+				})}
+				buildConfig={items => ({
+					providers: items.entries.map(name => ({name})),
+				})}
+				hasItems={items => items.entries.length > 0}
+				renderConfigureStep={({items}) => <ConfigureCapture items={items} />}
+				renderSummaryItems={noopRenderSummary}
+				projectDir={testDir}
+				onComplete={() => {}}
+			/>,
+		);
+
+		stdin.write('\r');
+		await new Promise(r => setTimeout(r, 100));
+
+		t.true(receivedOnFirstRender.length >= 1);
+		for (const captured of receivedOnFirstRender) {
+			t.deepEqual(captured, ['openai', 'anthropic']);
+		}
+
+		const output = lastFrame()!;
+		t.regex(output, /entries: openai,anthropic/);
+	},
+);
+
+
+
+test.serial(
+	'saving a new config creates it owner-only and leaves no temp file behind',
+	async t => {
+		if (process.platform === 'win32') {
+			t.pass('skipped: POSIX file modes are not meaningful on Windows');
+			return;
+		}
+		const testDir = join(tmpdir(), `nanocoder-wizard-test-mode-${Date.now()}`);
+		mkdirSync(testDir, {recursive: true});
+		t.teardown(() => rmSync(testDir, {recursive: true, force: true}));
+
+		const configFileName = 'agents.config.json';
+		const configPath = join(testDir, configFileName);
+		const settle = () => new Promise(r => setTimeout(r, 100));
+
+		const {lastFrame, stdin} = renderWithTheme(
+			<BaseConfigWizard<FakeItems>
+				title="Title"
+				focusId="mode-wizard"
+				configFileName={configFileName}
+				initialItems={{entries: []}}
+				parseConfig={() => ({entries: []})}
+				buildConfig={items => ({entries: items.entries})}
+				hasItems={items => items.entries.length > 0}
+				renderConfigureStep={({onComplete}) => {
+					setTimeout(() => onComplete({entries: ['saved']}), 10);
+					return <></>;
+				}}
+				renderSummaryItems={noopRenderSummary}
+				projectDir={testDir}
+				onComplete={() => {}}
+			/>,
+		);
+
+		// The location step lists "Global user config" first; move down to
+		// "Current project directory" and select it.
+		stdin.write('\u001B[B');
+		await settle();
+		stdin.write('\r');
+		await settle();
+
+		// A project-scoped config holds keys in the repo, so the summary warns.
+		t.regex(lastFrame()!, /inside your project/);
+
+		// Summary step: Enter saves.
+		stdin.write('\r');
+		await settle();
+
+		t.true(existsSync(configPath), 'Expected the config file to be written');
+		t.deepEqual(JSON.parse(readFileSync(configPath, 'utf-8')), {
+			entries: ['saved'],
+		});
+		t.is(
+			statSync(configPath).mode & 0o777,
+			0o600,
+			'A config file holding API keys must be created owner-only',
+		);
+		t.false(
+			readdirSync(testDir).some(name => name.endsWith('.tmp')),
+			'A write must not leave a temp file behind',
+		);
+	},
+);
+
+test.serial('Esc belongs to a step that claims it, and to the wizard otherwise', async t => {
+	const testDir = mkdtempSync(join(tmpdir(), 'nanocoder-wizard-esc-'));
+	let cancelled = 0;
+	const ClaimingStep = () => {
+		const [claimed, setClaimed] = React.useState(true);
+		useWizardEscape(claimed ? 'Back' : null);
+		useInput((_input, key) => {
+			if (key.escape) setClaimed(false);
+		});
+		return <Text>{claimed ? 'inside a field' : 'step menu'}</Text>;
+	};
+	const {stdin, lastFrame, unmount} = renderWithTheme(
+		<BaseConfigWizard<FakeItems>
+			title="Title"
+			focusId="esc-wizard"
+			configFileName=".x.json"
+			initialItems={{entries: []}}
+			parseConfig={() => ({entries: []})}
+			buildConfig={items => items}
+			hasItems={items => items.entries.length > 0}
+			renderConfigureStep={() => <ClaimingStep />}
+			renderSummaryItems={noopRenderSummary}
+			projectDir={testDir}
+			onComplete={() => {}}
+			onCancel={() => {
+				cancelled++;
+			}}
+		/>,
+	);
+	const waitFor = async (text: string) => {
+		for (let i = 0; i < 100 && !lastFrame()?.includes(text); i++) {
+			await new Promise(r => setTimeout(r, 20));
+		}
+		t.true(lastFrame()?.includes(text), text);
+		await new Promise(r => setTimeout(r, 50));
+	};
+
+	await new Promise(r => setTimeout(r, 50));
+	stdin.write('\r');
+	await waitFor('inside a field');
+	t.true(lastFrame()?.includes('Esc: Back'));
+	stdin.write('\u001B');
+	await waitFor('step menu');
+	t.is(cancelled, 0);
+
+	await waitFor('Esc: Exit wizard');
+	stdin.write('\u001B');
+	for (let i = 0; i < 100 && cancelled === 0; i++) {
+		await new Promise(r => setTimeout(r, 20));
+	}
+	t.is(cancelled, 1);
+	unmount();
+	rmSync(testDir, {recursive: true, force: true});
+});

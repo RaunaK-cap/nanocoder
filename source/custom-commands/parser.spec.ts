@@ -333,6 +333,41 @@ Content`;
 // Multi-line String Tests
 // ============================================================================
 
+test('parseEnhancedFrontmatter keeps inline values that end with > or |', t => {
+	const filePath = join(testDir, 'ends-with-gt.md');
+	const content = `---
+description: Render a <Component>
+aliases: [rc]
+parameters: [name]
+---
+Body {{name}}`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, 'Render a <Component>');
+	t.deepEqual(result.metadata.aliases, ['rc']);
+	t.deepEqual(result.metadata.parameters, ['name']);
+	t.is(result.content, 'Body {{name}}');
+});
+
+test('parseEnhancedFrontmatter keeps inline values that contain a pipe', t => {
+	const filePath = join(testDir, 'contains-pipe.md');
+	const content = `---
+description: a | b
+aliases: [pipe]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, 'a | b');
+	t.deepEqual(result.metadata.aliases, ['pipe']);
+});
+
 test('parseEnhancedFrontmatter parses multi-line string with pipe', t => {
 	const filePath = join(testDir, 'multiline-pipe.md');
 	const content = `---
@@ -412,10 +447,84 @@ Content`;
 
 	const result = parseCommandFile(filePath);
 
-	// Blank lines within multi-line blocks are preserved by the parser
-	// The regex needs to match literal newlines in the string
-	t.true(result.metadata.description!.includes('Line 1'));
-	t.true(result.metadata.description!.includes('Line 2'));
+	t.is(result.metadata.description, 'Line 1\n\nLine 2');
+});
+
+test('parseEnhancedFrontmatter keeps lines starting with # inside a block scalar', t => {
+	const filePath = join(testDir, 'multiline-hash-middle.md');
+	const content = `---
+description: |
+  Runs the tests.
+  # Then fixes failures
+  Reports back.
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(
+		result.metadata.description,
+		'Runs the tests.\n# Then fixes failures\nReports back.',
+	);
+});
+
+test('parseEnhancedFrontmatter keeps a block scalar whose last line starts with #', t => {
+	const filePath = join(testDir, 'multiline-hash-last.md');
+	const content = `---
+description: |
+  Run the release.
+  #1 rule: never skip CI
+---
+Do the release.`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, 'Run the release.\n#1 rule: never skip CI');
+});
+
+test('parseEnhancedFrontmatter parses keys after a block scalar that ends with a blank line', t => {
+	const filePath = join(testDir, 'multiline-then-key.md');
+	const content = `---
+description: |
+  First paragraph.
+
+  Second paragraph.
+
+aliases: [rel]
+# a real comment
+tags:
+  - release
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata, {
+		description: 'First paragraph.\n\nSecond paragraph.',
+		aliases: ['rel'],
+		tags: ['release'],
+	});
+});
+
+test('parseEnhancedFrontmatter does not swallow the next key after an empty block scalar', t => {
+	const filePath = join(testDir, 'multiline-empty.md');
+	const content = `---
+description: |
+aliases: [x]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata, {aliases: ['x']});
 });
 
 // ============================================================================
@@ -645,6 +754,58 @@ test('substituteTemplateVariables handles empty replacement values', t => {
 	t.is(result, 'Start: , End');
 });
 
+test('substituteTemplateVariables does not re-expand placeholders inside inserted values', t => {
+	// {{args}} containing built-in placeholders stays literal.
+	t.is(
+		substituteTemplateVariables('Explain this: {{args}}', {
+			args: 'Handlebars {{command}} and {{cwd}}',
+			cwd: '/Users/me/project',
+			command: 'explain',
+		}),
+		'Explain this: Handlebars {{command}} and {{cwd}}',
+	);
+	// The template's own placeholders still expand alongside literal {{args}}.
+	t.is(
+		substituteTemplateVariables('Command {{command}} in {{cwd}}: {{args}}', {
+			args: 'Handlebars {{command}} and {{cwd}}',
+			cwd: '/Users/me/project',
+			command: 'explain',
+		}),
+		'Command explain in /Users/me/project: Handlebars {{command}} and {{cwd}}',
+	);
+	// Named parameter containing another parameter's placeholder stays literal.
+	t.is(
+		substituteTemplateVariables('Translate {{text}} to {{lang}}', {
+			text: 'Hello {{lang}}',
+			lang: 'French',
+		}),
+		'Translate Hello {{lang}} to French',
+	);
+	// A value containing its own placeholder stays literal.
+	t.is(
+		substituteTemplateVariables('Input: {{args}}', {
+			args: 'keep {{args}} as-is',
+		}),
+		'Input: keep {{args}} as-is',
+	);
+});
+
+test('substituteTemplateVariables handles overlapping keys and ignores Object.prototype', t => {
+	t.is(
+		substituteTemplateVariables('{{args}} and {{arg}}', {
+			arg: 'one',
+			args: 'many',
+		}),
+		'many and one',
+	);
+	t.is(
+		substituteTemplateVariables('{{toString}} {{__proto__}} {{name}}', {
+			name: 'World',
+		}),
+		'{{toString}} {{__proto__}} World',
+	);
+});
+
 // ============================================================================
 // Edge Cases and Error Handling
 // ============================================================================
@@ -679,9 +840,10 @@ Content`;
 
 	const result = parseCommandFile(filePath);
 
-	// BOM character prevents frontmatter parsing, so entire file is content
-	// The metadata will be empty since no frontmatter was detected
-	t.true(result.content.includes('Command'));
+	// A leading BOM is stripped before splitting, so the frontmatter block is
+	// recognised and the body no longer contains the marker lines.
+	t.is(result.metadata.description, 'Command');
+	t.is(result.content, 'Content');
 });
 
 test('parseCommandFile handles very long description', t => {
@@ -924,4 +1086,103 @@ Content`;
 
 	t.is(result.metadata.description, 'Command with: colon');
 	t.deepEqual(result.metadata.tags, ['tag:one', 'tag:two']);
+});
+
+test('parseEnhancedFrontmatter keeps unmatched trailing quote in description', t => {
+	const filePath = join(testDir, 'unmatched-trailing-quote.md');
+	const content = `---
+description: Rename 'foo'
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, "Rename 'foo'");
+});
+
+test('parseEnhancedFrontmatter keeps unmatched leading quote in description', t => {
+	const filePath = join(testDir, 'unmatched-leading-quote.md');
+	const content = `---
+description: "quoted start only
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, '"quoted start only');
+});
+
+test('parseEnhancedFrontmatter strips matching quotes in description', t => {
+	const filePath = join(testDir, 'matching-quotes.md');
+	const content = `---
+description: "Hello world"
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.is(result.metadata.description, 'Hello world');
+});
+
+test('parseEnhancedFrontmatter keeps commas inside quoted inline array items', t => {
+	const filePath = join(testDir, 'quoted-comma-params.md');
+	const content = `---
+parameters: ["base=a,b", name]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.parameters, ['base=a,b', 'name']);
+});
+
+test('parseEnhancedFrontmatter splits mixed quoted and unquoted inline array items', t => {
+	const filePath = join(testDir, 'mixed-quoted-array.md');
+	const content = `---
+aliases: [a, 'b,c', "d"]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.aliases, ['a', 'b,c', 'd']);
+});
+
+test('parseEnhancedFrontmatter does not open a quote on an apostrophe inside an unquoted item', t => {
+	const filePath = join(testDir, 'apostrophe-in-array-item.md');
+	const content = `---
+aliases: [it's, foo]
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.aliases, ["it's", 'foo']);
+});
+
+test('parseEnhancedFrontmatter keeps unmatched trailing quote in block list item', t => {
+	const filePath = join(testDir, 'block-list-unmatched-quote.md');
+	const content = `---
+aliases:
+  - Rename 'foo'
+---
+Content`;
+
+	writeFileSync(filePath, content, 'utf-8');
+
+	const result = parseCommandFile(filePath);
+
+	t.deepEqual(result.metadata.aliases, ["Rename 'foo'"]);
 });

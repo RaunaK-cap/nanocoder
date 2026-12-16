@@ -16,6 +16,7 @@
 	},
 	"ignoreDependencies": ["lint-staged"],
 	"ignoreBinaries": [
+		"openssl",
 		"vsce",
 		"semgrep",
 		"which",
@@ -30,7 +31,8 @@
 		".husky/**",
 		".github/**",
 		"benchmarks/count-loader.mjs",
-		"benchmarks/agent/fixtures/**"
+		"benchmarks/agent/fixtures/**",
+		"examples/**"
 	],
 	"ignoreExportsUsedInFile": {
 		"interface": true,

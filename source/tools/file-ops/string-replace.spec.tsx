@@ -1,4 +1,4 @@
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, utimes, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'ava';
@@ -500,6 +500,89 @@ test('string_replace validator: rejects empty old_str', async t => {
 	} finally {
 		process.chdir(originalCwd);
 	}
+});
+
+// ============================================================================
+// Missing / non-string new_str (malformed model calls)
+// ============================================================================
+
+// Runs the validator from inside testDir on a file the model has already read,
+// so the call reaches the argument checks rather than the read-before-edit gate.
+async function validateSeenFile(args: unknown) {
+	const validator = stringReplaceTool.validator;
+	if (!validator) throw new Error('Validator not defined');
+
+	const originalCwd = process.cwd();
+	try {
+		process.chdir(testDir);
+		markFileSeenAndVisible('test.txt');
+		// biome-ignore lint/suspicious/noExplicitAny: simulating malformed model call
+		return await validator(args as any);
+	} finally {
+		process.chdir(originalCwd);
+	}
+}
+
+test('string_replace validator: rejects missing new_str', async t => {
+	await createTestFile('test.txt', 'alpha\nbeta\n');
+
+	const result = await validateSeenFile({path: 'test.txt', old_str: 'beta'});
+
+	t.false(result.valid);
+	if (!result.valid) {
+		t.regex(result.error, /new_str/);
+	}
+});
+
+test('string_replace validator: rejects non-string new_str', async t => {
+	await createTestFile('test.txt', 'alpha\nbeta\n');
+
+	for (const new_str of [123, null, {text: 'x'}]) {
+		const result = await validateSeenFile({
+			path: 'test.txt',
+			old_str: 'beta',
+			new_str,
+		});
+		t.false(result.valid, `expected rejection for new_str=${JSON.stringify(new_str)}`);
+	}
+});
+
+test('string_replace validator: missing new_str on a CRLF file returns an error instead of throwing', async t => {
+	await createTestFile('test.txt', 'alpha\r\nbeta\r\n');
+
+	const result = await validateSeenFile({path: 'test.txt', old_str: 'beta'});
+
+	t.false(result.valid);
+	if (!result.valid) {
+		t.regex(result.error, /new_str/);
+	}
+});
+
+test('string_replace: execute rejects missing new_str and leaves the file unchanged', async t => {
+	const original = 'alpha\nbeta\n';
+	const filePath = await createTestFile('test.txt', original);
+
+	await t.throwsAsync(
+		async () => {
+			// biome-ignore lint/suspicious/noExplicitAny: simulating malformed model call
+			await executeStringReplace({path: filePath, old_str: 'beta'} as any);
+		},
+		{message: /new_str/},
+	);
+
+	t.is(await readFile(filePath, 'utf-8'), original);
+});
+
+test('string_replace validator: still accepts empty new_str (deletion)', async t => {
+	await createTestFile('test.txt', 'alpha\nbeta\n');
+
+	const result = await validateSeenFile({
+		path: 'test.txt',
+		old_str: 'beta\n',
+		new_str: '',
+	});
+
+	t.true(result.valid);
 });
 
 test('string_replace validator: rejects when content not found', async t => {
@@ -1670,4 +1753,114 @@ test.serial('string_replace: a file changed outside after the read is refused', 
 	} finally {
 		process.chdir(originalCwd);
 	}
+});
+
+test.serial('string_replace refuses same-size external edits with restored mtime', async t => {
+	const filePath = await createTestFile('same-metadata.txt', 'alpha\nvalue\n');
+	const originalCwd = process.cwd();
+	const fixedTime = new Date('2020-01-01T00:00:00.000Z');
+	try {
+		process.chdir(testDir);
+		await utimes(filePath, fixedTime, fixedTime);
+		await readFileTool.tool.execute!(
+			{path: 'same-metadata.txt'},
+			{toolCallId: 'test', messages: []},
+		);
+
+		await writeFile(filePath, 'omega\nvalue\n', 'utf-8');
+		await utimes(filePath, fixedTime, fixedTime);
+		const validation = await stringReplaceTool.validator!({
+			path: 'same-metadata.txt',
+			old_str: 'value',
+			new_str: 'VALUE',
+		});
+		t.true(validation.valid);
+
+		await t.throwsAsync(
+			executeStringReplace({
+				path: 'same-metadata.txt',
+				old_str: 'value',
+				new_str: 'VALUE',
+			}),
+			{message: /changed since it was read/i},
+		);
+		t.is(await readFile(filePath, 'utf-8'), 'omega\nvalue\n');
+	} finally {
+		process.chdir(originalCwd);
+	}
+});
+
+// ============================================================================
+// Overlapping matches (#2236)
+// ============================================================================
+
+test('string_replace: overlapping matches are rejected as ambiguous', async t => {
+	// "aa" starts at index 0 and 1, but split() sees one hit, so the tool used
+	// to accept it and write "Ba".
+	const filePath = await createTestFile('a.txt', 'aaa');
+
+	await t.throwsAsync(
+		executeStringReplace({path: filePath, old_str: 'aa', new_str: 'B'}),
+		{message: /Found 2 matches/},
+	);
+
+	t.is(await readFile(filePath, 'utf-8'), 'aaa');
+});
+
+test('string_replace: overlapping repeated lines are rejected as ambiguous', async t => {
+	// "x\nx" covers lines 1-2 and 2-3.
+	const filePath = await createTestFile('b.txt', 'x\nx\nx\n');
+
+	await t.throwsAsync(
+		executeStringReplace({path: filePath, old_str: 'x\nx', new_str: 'Y'}),
+		{message: /Found 2 matches/},
+	);
+
+	t.is(await readFile(filePath, 'utf-8'), 'x\nx\nx\n');
+});
+
+test('string_replace validator: rejects overlapping matches', async t => {
+	await createTestFile('overlap.txt', 'aaa');
+
+	const validator = stringReplaceTool.validator;
+	if (!validator) {
+		t.fail('Validator not defined');
+		return;
+	}
+
+	const originalCwd = process.cwd();
+	try {
+		process.chdir(testDir);
+		markFileSeenAndVisible('overlap.txt');
+
+		const result = await validator({
+			path: 'overlap.txt',
+			old_str: 'aa',
+			new_str: 'B',
+		});
+
+		t.false(result.valid);
+		if (!result.valid) t.regex(result.error, /Found 2 matches/);
+	} finally {
+		process.chdir(originalCwd);
+	}
+});
+
+test('string_replace formatter: previews overlapping matches as ambiguous', async t => {
+	const filePath = await createTestFile('overlap-preview.txt', 'aaa');
+
+	const formatter = stringReplaceTool.formatter;
+	if (!formatter) {
+		t.fail('Formatter not defined');
+		return;
+	}
+
+	const element = await formatter({
+		path: filePath,
+		old_str: 'aa',
+		new_str: 'B',
+	});
+	const {lastFrame} = render(<TestThemeProvider>{element}</TestThemeProvider>);
+
+	t.regex(lastFrame() ?? '', /Found 2 matches/);
 });

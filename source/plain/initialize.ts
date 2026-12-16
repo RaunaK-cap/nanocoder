@@ -8,10 +8,12 @@ import {
 	loadPreferences,
 	updateLastUsed,
 } from '@/config/preferences';
+import {getActiveProfile} from '@/config/profile';
 import {validateProjectConfigSecurity} from '@/config/validation';
 import {CustomCommandLoader} from '@/custom-commands/loader';
 import {resolveStartupProvider} from '@/hooks/startup-provider';
 import {setAvailableSubagents} from '@/input/prompt-processor';
+import {startConfiguredLSPServers} from '@/lsp/start-configured';
 import {
 	setCommandLoaderGetter,
 	setToolManagerGetter,
@@ -25,7 +27,7 @@ import {
 } from '@/subagents/subagent-executor';
 import {getSubagentLoader} from '@/subagents/subagent-loader';
 import {setAgentToolExecutor, setAvailableAgentNames} from '@/tools/agent-tool';
-import {ToolManager} from '@/tools/tool-manager';
+import {describeSkippedMCPTools, ToolManager} from '@/tools/tool-manager';
 import type {DevelopmentMode, LLMClient, MCPInitResult} from '@/types/index';
 
 export interface PlainInitResult {
@@ -41,6 +43,10 @@ export interface PlainInitOptions {
 	cliModel?: string;
 	/** The run's mode, so its subagents are offered what the main agent is. */
 	developmentMode?: DevelopmentMode;
+	/** Avoid changing the user's last-provider/model preference for a scoped run. */
+	persistSelection?: boolean;
+	/** Start language servers so the LSP tools work; only `run` / `--plain` ask. */
+	startLanguageServers?: boolean;
 }
 
 /**
@@ -61,6 +67,7 @@ export async function initializePlain(
 	setCommandLoaderGetter(() => customCommandLoader);
 	commandRegistry.registerLazy(lazyCommands);
 
+	const activeProfile = getActiveProfile();
 	// Same rule as the TUI: a saved provider that has since been renamed or
 	// removed falls back to the first configured one instead of failing the
 	// run; an explicit --provider stays strict.
@@ -69,13 +76,14 @@ export async function initializePlain(
 		undefined,
 		preferences.lastProvider,
 		loadAllProviderConfigs().map(p => p.name),
+		activeProfile?.provider,
 	);
 	if (staleName) {
 		writeStatus(
 			`Saved provider '${staleName}' is not in agents.config.json — falling back to the first configured provider.`,
 		);
 	}
-	const preferredModel = options.cliModel;
+	const preferredModel = options.cliModel || activeProfile?.model;
 
 	let client: LLMClient;
 	let actualProvider: string;
@@ -120,7 +128,9 @@ export async function initializePlain(
 		}
 	}
 
-	updateLastUsed(actualProvider, finalModel);
+	if (options.persistSelection !== false) {
+		updateLastUsed(actualProvider, finalModel);
+	}
 	setAutoCommitClient(client);
 
 	const subagentExecutor = new SubagentExecutor(
@@ -173,7 +183,10 @@ export async function initializePlain(
 	setAvailableSubagents(agentSummaries);
 	setAvailableAgentNames(agentSummaries);
 
-	await initializeMCP(toolManager);
+	await Promise.all([
+		initializeMCP(toolManager),
+		options.startLanguageServers ? initializeLSP() : undefined,
+	]);
 
 	return {
 		client,
@@ -182,6 +195,27 @@ export async function initializePlain(
 		provider: actualProvider,
 		model: finalModel,
 	};
+}
+
+// Awaited rather than left in the background as the TUI does: a run can
+// call the LSP tools on its first step, before startup would finish.
+async function initializeLSP(): Promise<void> {
+	const configured = new Set(
+		getAppConfig().lspServers?.map(server => server.name) ?? [],
+	);
+	try {
+		await startConfiguredLSPServers(result => {
+			if (result.success) {
+				writeStatus(`LSP server connected: ${result.serverName}`);
+			} else if (configured.has(result.serverName)) {
+				writeStatus(
+					`LSP server failed: ${result.serverName} (${result.error})`,
+				);
+			}
+		});
+	} catch (error) {
+		writeStatus(`LSP initialization error: ${String(error)}`);
+	}
 }
 
 async function initializeMCP(toolManager: ToolManager): Promise<void> {
@@ -199,12 +233,16 @@ async function initializeMCP(toolManager: ToolManager): Promise<void> {
 	};
 
 	try {
-		await toolManager.initializeMCP(
+		const results = await toolManager.initializeMCP(
 			config.mcpServers,
 			onProgress,
 			undefined,
 			config.tune,
 		);
+		for (const result of results) {
+			const warning = describeSkippedMCPTools(result);
+			if (warning) writeStatus(warning);
+		}
 	} catch (error) {
 		writeStatus(`MCP initialization error: ${String(error)}`);
 	}

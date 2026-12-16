@@ -22,7 +22,7 @@ You don't need to explicitly ask for a subagent — the main agent decides when 
 
 ### Parallel Execution
 
-The main agent can call the `agent` tool multiple times in a single response. All agent calls execute in parallel for maximum efficiency. This is useful for independent research tasks — for example, exploring different parts of the codebase simultaneously.
+The main agent can call the `agent` tool multiple times in a single response. In an interactive chat all agent calls execute in parallel for maximum efficiency. Plain runs (`--plain`, or `nanocoder run` without a terminal) and ACP editors execute them one after another. This is useful for independent research tasks, for example exploring different parts of the codebase simultaneously.
 
 A maximum of 5 agents can run concurrently. Excess calls receive an error and can be retried.
 
@@ -152,7 +152,7 @@ A project-level agent with the same `name` as a built-in or user-level agent ove
 - Subagent tools respect the same approval rules as the main agent, in the parent's current [development mode](development-modes.md). File edits prompt in normal mode; bash prompts in every mode except yolo (and headless); anything in the `alwaysAllow` list runs without a prompt.
 - Subagents also get the parent mode's tool exclusions. A subagent started in plan mode is never offered `write_file`, `execute_bash`, or any other tool plan mode removes, and a headless (daemon-triggered) subagent is never offered `ask_user`, `agent` or `write_plan`, or custom tools that are not `approval: never`. Other built-in tools and MCP tools do run in headless mode without confirmation; see [Skills](skills.md#the-daemon).
 - The `tools` key in the agent definition controls which tools the subagent can access. Use this to restrict subagents to only the tools they need. The allow-list is enforced when a tool is *executed*, not just when the tool set is offered to the model, so a subagent cannot reach a tool it was never granted — including by naming one the model invented.
-- The session-artifact tools `write_plan`, `write_tasks`, and `write_walkthrough` are never available to a subagent, regardless of its `tools` list. Subagents run under the parent's session, so allowing them would let a subagent overwrite the plan, task list, or walkthrough the main conversation is working from. Subagents report back through their return value instead.
+- The session-artifact tools `write_plan`, `update_plan_node`, `write_tasks`, and `write_walkthrough` are never available to a subagent, regardless of its `tools` list. Subagents run under the parent's session, so allowing them would let a subagent overwrite the plan, task list, or walkthrough the main conversation is working from. Subagents report back through their return value instead.
 - The top-level `nanocoder.alwaysAllow` list in `agents.config.json` applies to every tool within subagents (built-in, custom, and git tools alike), so you can configure which tools run without prompts.
 
 ## Loop Protection
@@ -160,6 +160,8 @@ A project-level agent with the same `name` as a built-in or user-level agent ove
 Subagents run on the same agent loop as `--plain` and ACP, with the same [retry limits](../configuration/index.md#retry-limits). There is nobody to ask inside a delegated run, so none of them pauses: hitting one fails the run with an error naming the setting.
 
 - **Repeated calls** (`maxRepeatedToolCalls`, default 3): a subagent that re-issues the identical tool call(s) on consecutive turns is stopped before the repeat that hits the cap runs. Calls to nonexistent tools, and calls whose arguments aren't valid JSON, count toward the streak too.
+- **Calls in a cycle** (`maxCycleTurns`, default 6): alternating two calls, or rotating three, never repeats a signature twice in a row, so the streak above cannot see it. When the same pattern comes round again with the same results, the subagent is nudged once and stops on the next trip.
+- **Failing on one target** (`maxFailuresPerTarget`, default 3): the same tool failing on the same path with the same error text stops the run even though the arguments differ each time, which is what a model rewriting its search string does instead of re-reading the file.
 - **Empty turns** (`maxEmptyTurns`): a turn with no text and no tool calls is nudged to continue, then the run stops.
 - **Malformed tool calls** (`maxMalformedRetries`): a model on the XML/JSON fallback path that writes an unparseable tool call is shown the error and asked to retry.
 - **Truncated turns** (`maxTruncatedTurns`): a reply cut off at the provider's output-token limit is asked to continue rather than returned as the answer.

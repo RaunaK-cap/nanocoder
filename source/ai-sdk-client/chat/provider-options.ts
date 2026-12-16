@@ -14,6 +14,20 @@ import {isOpenRouterProvider} from '../providers/openrouter.js';
  */
 export type ProviderOptions = Record<string, Record<string, unknown>>;
 
+// The OpenAI-compatible SDK sets these from the active chat request.
+const CHAT_REQUEST_FIELDS = new Set(['model', 'messages', 'tools', 'stream']);
+
+function safeExtraBody(
+	extraBody: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+	if (!extraBody || typeof extraBody !== 'object' || Array.isArray(extraBody)) {
+		return {};
+	}
+	return Object.fromEntries(
+		Object.entries(extraBody).filter(([key]) => !CHAT_REQUEST_FIELDS.has(key)),
+	);
+}
+
 /**
  * Whether to mark this provider's requests with Anthropic cache breakpoints.
  *
@@ -33,7 +47,10 @@ export function isPromptCachingEnabled(
 /**
  * Build the `providerOptions` value for a streamText/generateText call.
  *
- * Currently handles two providers:
+ * Currently handles provider-specific options for:
+ *   - anthropic, google, github-copilot and plain openai-compatible
+ *     providers: the top-level `reasoningEffort` is mapped to each SDK's own
+ *     field, and nothing is sent when it is unset.
  *   - chatgpt-codex: requires `instructions`, `store: false`, and reasoning
  *     controls under the `openai` provider key (Responses API).
  *   - openrouter: forwards `provider`, `reasoning`, `plugins`, `models`,
@@ -53,7 +70,9 @@ export function buildProviderOptions(
 	providerConfig: AIProviderConfig,
 	systemContent: string,
 	modelParameters: ModelParameters | undefined,
+	modelId?: string,
 ): ProviderOptions | undefined {
+	const effort = modelParameters?.reasoningEffort;
 	if (providerConfig.sdkProvider === 'chatgpt-codex') {
 		return {
 			openai: {
@@ -65,14 +84,41 @@ export function buildProviderOptions(
 		};
 	}
 
+	if (providerConfig.sdkProvider === 'anthropic') {
+		if (!effort) return undefined;
+		// Anthropic's effort scale starts at low.
+		return {anthropic: {effort: effort === 'minimal' ? 'low' : effort}};
+	}
+
+	if (providerConfig.sdkProvider === 'google') {
+		if (!effort) return undefined;
+		return {google: {thinkingConfig: googleThinking(effort, modelId)}};
+	}
+
+	if (providerConfig.sdkProvider === 'github-copilot') {
+		if (!effort) return undefined;
+		return {openai: {reasoningEffort: effort}};
+	}
+
+	// The OpenAI-compatible SDK drops its own `topK` setting, so it travels in the
+	// request body instead.
+	const topK =
+		modelParameters?.topK === undefined ? {} : {top_k: modelParameters.topK};
+
+	const usesOpenAICompatible =
+		providerConfig.sdkProvider === undefined ||
+		providerConfig.sdkProvider === 'openai-compatible';
+
 	if (isOpenRouterProvider(providerConfig.name)) {
 		const openrouter = providerConfig.openrouter;
 		const reasoning = buildOpenRouterReasoning(openrouter, modelParameters);
 
-		// Start from the generic escape-hatch so typed fields below can
-		// override anything the user happened to spell the same way.
 		const payload: Record<string, unknown> = {
-			...(openrouter?.extraBody ?? {}),
+			...safeExtraBody(
+				usesOpenAICompatible ? providerConfig.extraBody : undefined,
+			),
+			...safeExtraBody(openrouter?.extraBody),
+			...(usesOpenAICompatible ? topK : {}),
 		};
 		if (openrouter?.provider !== undefined) {
 			payload['provider'] = openrouter.provider;
@@ -102,7 +148,37 @@ export function buildProviderOptions(
 		return {[openAICompatibleOptionsKey(providerConfig.name)]: payload};
 	}
 
+	if (usesOpenAICompatible) {
+		const payload: Record<string, unknown> = {
+			...safeExtraBody(providerConfig.extraBody),
+			...topK,
+			...(effort ? {reasoningEffort: effort} : {}),
+		};
+		if (Object.keys(payload).length > 0) {
+			return {[openAICompatibleOptionsKey(providerConfig.name)]: payload};
+		}
+	}
+
 	return undefined;
+}
+
+const GEMINI_THINKING_BUDGET: Record<
+	NonNullable<ModelParameters['reasoningEffort']>,
+	number
+> = {
+	minimal: 512,
+	low: 1024,
+	medium: 8192,
+	high: 24576,
+};
+
+// Gemini 3 takes a thinking level; earlier Gemini models take a token budget.
+function googleThinking(
+	effort: NonNullable<ModelParameters['reasoningEffort']>,
+	modelId: string | undefined,
+): Record<string, unknown> {
+	if (modelId?.startsWith('gemini-3')) return {thinkingLevel: effort};
+	return {thinkingBudget: GEMINI_THINKING_BUDGET[effort]};
 }
 
 /**

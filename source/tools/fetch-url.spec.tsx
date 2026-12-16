@@ -735,8 +735,8 @@ const longPageHtml = (entries: number) =>
 	).join('')}</body></html>`;
 
 /**
- * Serve `html` for every URL and count what is requested. A HEAD is the
- * redirect probe; a GET is the conversion, the one that moves the body.
+ * Serve `html` for every URL and count requests. HEAD probes redirects; one
+ * GET downloads the page for conversion.
  */
 const servePages = (html: string) => {
 	const requests = {head: 0, get: 0};
@@ -761,6 +761,105 @@ const callFetchUrl = async (args: {
 	max_length?: number;
 }): Promise<string> =>
 	await fetchUrlTool.tool.execute!(args, {toolCallId: 'test', messages: []});
+
+test.serial('fetch_url aborts the page request when the turn is cancelled', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+	const originalFetch = globalThis.fetch;
+	const controller = new AbortController();
+	let requestStarted!: () => void;
+	let requestAborted = false;
+	const started = new Promise<void>(resolve => {
+		requestStarted = resolve;
+	});
+	globalThis.fetch = async (_input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		return await new Promise<Response>((_resolve, reject) => {
+			const signal = init?.signal;
+			if (!signal) throw new Error('fetch_url did not pass an abort signal');
+			signal.addEventListener(
+				'abort',
+				() => {
+					requestAborted = true;
+					reject(signal.reason);
+				},
+				{once: true},
+			);
+			requestStarted();
+		});
+	};
+
+	try {
+		const pending = fetchUrlTool.tool.execute!(
+			{url: 'https://pages.example.test/slow'},
+			{toolCallId: 'test', messages: [], abortSignal: controller.signal},
+		);
+		await started;
+		controller.abort();
+		await t.throwsAsync(pending, {any: true});
+		t.true(requestAborted);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test.serial('fetch_url retries a transient page response before conversion', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+	const originalFetch = globalThis.fetch;
+	let pageAttempts = 0;
+	globalThis.fetch = async (_input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		pageAttempts++;
+		if (pageAttempts === 1) {
+			return new Response(null, {
+				status: 503,
+				statusText: 'Service Unavailable',
+				headers: {'retry-after': '0'},
+			});
+		}
+		return new Response('<html><body><h1>Recovered</h1></body></html>', {
+			status: 200,
+			headers: {'content-type': 'text/html'},
+		});
+	};
+
+	try {
+		const result = await callFetchUrl({url: 'https://pages.example.test/retry'});
+		t.regex(result, /Recovered/);
+		t.is(pageAttempts, 2);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test.serial('fetch_url rejects a page larger than the converter limit', async t => {
+	if (!fetchUrlTool) {
+		t.pass('Skipping test - fetch-url module not available');
+		return;
+	}
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async (_input, init) =>
+		init?.method === 'HEAD'
+			? new Response(null, {status: 200})
+			: new Response(null, {
+					status: 200,
+					headers: {'content-length': String(10 * 1024 * 1024 + 1)},
+				});
+
+	try {
+		await t.throwsAsync(
+			callFetchUrl({url: 'https://pages.example.test/too-large'}),
+			{message: /Response too large/},
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
 
 test.serial(
 	'windows join back into the whole page with no gap and no overlap',
@@ -1236,4 +1335,58 @@ test.serial('the cache belongs to the address the redirects reached', async t =>
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
+});
+
+let fileCount = 0;
+const fetchBody = async (
+	body: string | Uint8Array,
+	contentType: string | null,
+): Promise<string> => {
+	// Pages are cached by URL.
+	const url = `https://pages.example.test/file-${fileCount++}`;
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async (_input, init) => {
+		if (init?.method === 'HEAD') return new Response(null, {status: 200});
+		const response = new Response(body as BodyInit, {status: 200});
+		response.headers.delete('content-type');
+		if (contentType) response.headers.set('content-type', contentType);
+		return response;
+	};
+	try {
+		return await callFetchUrl({url});
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+};
+
+test.serial('fetch_url returns text that is not HTML unchanged', async t => {
+	const source = 'const a: Array<string> = [];\n\n\tif (a < b) {}\n# not a heading\n';
+	const json = '{\n  "html": "<b>bold</b>"\n}';
+	t.is(await fetchBody(source, 'text/plain; charset=utf-8'), source);
+	t.is(await fetchBody(json, 'application/json'), json);
+	t.is(await fetchBody(source, null), source);
+});
+
+test.serial('fetch_url converts HTML, declared or recognised by its content', async t => {
+	const html =
+		'<!doctype html><html><body><h1>Title</h1><p>Some <b>bold</b> text.</p></body></html>';
+	for (const type of ['text/html', 'application/xhtml+xml', null]) {
+		const result = await fetchBody(html, type);
+		t.regex(result, /Title/, String(type));
+		t.regex(result, /\*\*bold\*\*/, String(type));
+		t.notRegex(result, /<h1>/, String(type));
+	}
+});
+
+test.serial('fetch_url decodes text with the charset the server declares', async t => {
+	const latin1 = new Uint8Array([0x63, 0x61, 0x66, 0xe9]);
+	t.is(await fetchBody(latin1, 'text/plain; charset=iso-8859-1'), 'caf\u00e9');
+	t.is(await fetchBody('plain', 'text/plain; charset=no-such-charset'), 'plain');
+});
+
+test.serial('fetch_url refuses binary data', async t => {
+	await t.throwsAsync(
+		fetchBody(new Uint8Array([0x89, 0x50, 0, 0, 1]), 'image/png'),
+		{message: /binary data \(image\/png\), not text/},
+	);
 });

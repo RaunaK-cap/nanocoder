@@ -1,5 +1,6 @@
 import type {LanguageModel} from 'ai';
-import {Agent} from 'undici';
+import type {Dispatcher} from 'undici';
+import {mergeCodexModels} from '@/auth/codex-models';
 import {getPrivacyPreference} from '@/config/preferences';
 import {
 	TIMEOUT_SOCKET_DEFAULT_MS,
@@ -16,12 +17,14 @@ import type {
 	StreamCallbacks,
 } from '@/types/index';
 import {getLogger} from '@/utils/logging';
+import {createDispatcher} from '@/utils/proxy-dispatcher';
 import {isLocalURL} from '@/utils/url-utils';
 import {handleChat} from './chat/chat-handler.js';
 import {PrefixTracker} from './chat/prefix-tracker.js';
 import {normalizeModelIdForRequest} from './model-id.js';
 import {
 	createProvider,
+	discoverCodexModels,
 	type TaggedProvider,
 } from './providers/provider-factory.js';
 import {getTlsConnectOptions} from './tls-config.js';
@@ -33,7 +36,7 @@ export class AISDKClient implements LLMClient {
 	private currentModel: string;
 	private availableModels: string[];
 	private providerConfig: AIProviderConfig;
-	private undiciAgent: Agent;
+	private undiciAgent: Dispatcher;
 	private cachedContextSize: number;
 	private maxRetries: number;
 	// Placeholder map for callers that do not supply their own. The TUI hands
@@ -81,7 +84,7 @@ export class AISDKClient implements LLMClient {
 				? 0
 				: (effectiveSocketTimeout ?? defaultTimeout);
 
-		this.undiciAgent = new Agent({
+		this.undiciAgent = createDispatcher({
 			connect: {
 				timeout: resolvedSocketTimeout,
 				...getTlsConnectOptions(this.providerConfig),
@@ -123,6 +126,13 @@ export class AISDKClient implements LLMClient {
 			client.providerConfig,
 			client.undiciAgent,
 		);
+		if (providerConfig.sdkProvider === 'chatgpt-codex') {
+			client.availableModels = mergeCodexModels(
+				client.availableModels,
+				await discoverCodexModels(providerConfig),
+			);
+			client.currentModel ||= client.availableModels[0] ?? '';
+		}
 		return client;
 	}
 

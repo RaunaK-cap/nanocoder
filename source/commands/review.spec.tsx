@@ -1,9 +1,15 @@
 import test from 'ava';
 import React from 'react';
 import stripAnsi from 'strip-ansi';
+import {ReviewActivityStore} from '@/review/review-activity';
+import {createReviewMessage} from '@/review/review-session';
 import {renderWithTheme} from '@/test-utils/render-with-theme';
 import type {Message} from '@/types/core';
-import {createReviewCommand, type ReviewDependencies} from './review';
+import {
+	createReviewCommand,
+	createReviewView,
+	type ReviewDependencies,
+} from './review';
 
 const baseMessages: Message[] = [
 	{role: 'user', content: '/review feature'},
@@ -18,6 +24,7 @@ const testMetadata = {
 
 function createClient(response: string) {
 	return {
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => ({
 			choices: [
 				{
@@ -140,14 +147,14 @@ test('reviewCommand has correct name and description', t => {
 	t.is(command.name, 'review');
 	t.regex(
 		command.description,
-		/Review a branch or PR diff for bugs, security issues, and style violations/,
+		/Grounded, evidence-checked review/,
 	);
 });
 
 test('review with no args reviews current branch (no usage error)', async t => {
 	let diffArgs: string[] = [];
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			diffArgs = args;
@@ -172,7 +179,7 @@ test('review with no args reviews current branch (no usage error)', async t => {
 });
 
 test('review returns an error when no client is available', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async () => '',
 		getCurrentBranch: async () => 'feature',
 		getDefaultBranch: async () => 'main',
@@ -192,7 +199,7 @@ test('review returns an error when no client is available', async t => {
 });
 
 test('review renders the model reply as a parsed Markdown assistant message', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return 'diff --git a/file.ts b/file.ts\n+const x = 1;';
@@ -224,7 +231,7 @@ test('review renders the model reply as a parsed Markdown assistant message', as
 test('review generates a review from the branch diff', async t => {
 	let receivedMessages: Message[] = [];
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return 'diff --git a/file.ts b/file.ts\n+const x = 1;';
@@ -234,6 +241,7 @@ test('review generates a review from the branch diff', async t => {
 	});
 
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages: Message[]) => {
 			receivedMessages = messages;
 			return {
@@ -270,7 +278,7 @@ test('review generates a review from the branch diff', async t => {
 });
 
 test('review warns when diff is empty', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse') return '';
 			return '';
@@ -292,8 +300,41 @@ test('review warns when diff is empty', async t => {
 	t.true(output.includes('No changes found'));
 });
 
+test('quick review falls back to uncommitted changes when the branch has no commits', async t => {
+	const receivedMessages: Message[] = [];
+	const command = createReviewView({
+		execGit: async args => {
+			if (args[0] === 'diff' && args.at(-1) === 'HEAD') {
+				return 'diff --git a/file.ts b/file.ts\n+const uncommitted = 1;';
+			}
+			if (args[0] === 'ls-files') return 'new-file.ts\n';
+			return '';
+		},
+		getCurrentBranch: async () => 'main',
+		getDefaultBranch: async () => 'main',
+	});
+
+	const result = await command.handler([], baseMessages, {
+		...testMetadata,
+		client: {
+			...createClient('Looks fine'),
+			chat: async (messages: Message[]) => {
+				receivedMessages.push(...messages);
+				return {choices: [{message: {content: 'Looks fine'}}]};
+			},
+		},
+	});
+	const output = renderWithTheme(result as React.ReactElement).lastFrame() || '';
+
+	t.true(
+		(receivedMessages[1]?.content as string).includes('const uncommitted = 1'),
+	);
+	t.regex(output, /uncommitted changes on "main"/);
+	t.regex(output, /Untracked files are not part of a quick review/);
+});
+
 test('review warns when the model returns an empty response', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return 'diff --git a/file.ts b/file.ts\n+const x = 1;';
@@ -316,7 +357,7 @@ test('review warns when the model returns an empty response', async t => {
 });
 
 test('review returns an error when the LLM request fails', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return 'diff --git a/file.ts b/file.ts\n+const x = 1;';
@@ -326,6 +367,7 @@ test('review returns an error when the LLM request fails', async t => {
 	});
 
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async () => {
 			throw new Error('LLM request failed');
 		},
@@ -345,7 +387,7 @@ test('review returns an error when the LLM request fails', async t => {
 });
 
 test('review returns an error when git fails', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async () => {
 			throw new Error('not a git repository');
 		},
@@ -369,7 +411,7 @@ test('review returns an error when git fails', async t => {
 test('review uses the review system prompt', async t => {
 	let systemPrompt = '';
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return 'diff --git a/file.ts b/file.ts\n+const x = 1;';
@@ -379,6 +421,7 @@ test('review uses the review system prompt', async t => {
 	});
 
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages: Message[]) => {
 			systemPrompt = (messages[0]?.content as string) || '';
 			return {
@@ -418,6 +461,7 @@ test('quick review resolves a bare PR number to the unique upstream parent', asy
 	let chatCalls = 0;
 	let receivedMessages: Message[] = [];
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (
 			messages: Message[],
 			requestOptions?: unknown,
@@ -432,7 +476,7 @@ test('quick review resolves a bare PR number to the unique upstream parent', asy
 			};
 		},
 	};
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(['quick', '42'], baseMessages, {
 		...testMetadata,
@@ -478,7 +522,7 @@ test('bare PR resolution treats a renamed upstream slug as the same repository',
 			'nano-collective/nanocoder': ['42'],
 		},
 	});
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(['quick', '42'], baseMessages, {
 		...testMetadata,
@@ -512,7 +556,7 @@ test('bare PR resolution ignores a stale remote that returns 404', async t => {
 			'deleted-org/gone': 'HTTP 404: Not Found',
 		},
 	});
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(['quick', '42'], baseMessages, {
 		...testMetadata,
@@ -548,11 +592,12 @@ test('bare PR number fails clearly when fork and upstream numbers collide', asyn
 		},
 	});
 	let chatCalls = 0;
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(['quick', '42'], baseMessages, {
 		...testMetadata,
 		client: {
+			getProviderConfig: () => ({config: {}}),
 			chat: async () => {
 				chatCalls += 1;
 				return {choices: [{message: {content: 'should not run'}}]};
@@ -575,7 +620,7 @@ test('bare PR number fails clearly when fork and upstream numbers collide', asyn
 
 test('explicit GitHub PR URL uses its owner and repository directly', async t => {
 	const {dependencies, ghCalls, gitCalls} = createGitHubFixture();
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(
 		['https://github.com/other-owner/other-repo/pull/42?tab=files'],
@@ -597,7 +642,7 @@ test('explicit GitHub PR URL uses its owner and repository directly', async t =>
 });
 
 test('review returns error for PR number when gh is unavailable', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async () => '',
 		getCurrentBranch: async () => 'feature',
 		getDefaultBranch: async () => 'main',
@@ -619,7 +664,7 @@ test('review returns error for PR number when gh is unavailable', async t => {
 
 test('review rejects extra target arguments and non-PR GitHub URLs', async t => {
 	let gitCalls = 0;
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async () => {
 			gitCalls += 1;
 			return '';
@@ -656,7 +701,7 @@ test('review returns error when GitHub cannot safely resolve a bare PR number', 
 			'user/repo/pulls/42': 'HTTP 403: Resource not accessible',
 		},
 	});
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(['42'], baseMessages, {
 		...testMetadata,
@@ -676,7 +721,7 @@ test('review returns error for PR number with no GitHub remotes', async t => {
 	const {dependencies} = createGitHubFixture({
 		remoteUrls: {origin: 'git@gitlab.com:user/repo.git'},
 	});
-	const command = createReviewCommand(dependencies);
+	const command = createReviewView(dependencies);
 
 	const result = await command.handler(['42'], baseMessages, {
 		...testMetadata,
@@ -693,7 +738,7 @@ test('review returns error for PR number with no GitHub remotes', async t => {
 });
 
 test('review rejects target starting with dash', async t => {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async () => '',
 		getCurrentBranch: async () => 'feature',
 		getDefaultBranch: async () => 'main',
@@ -715,7 +760,7 @@ test('review rejects target starting with dash', async t => {
 test('review with no args reviews current branch against default', async t => {
 	let diffArgs: string[] = [];
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			diffArgs = args;
@@ -742,7 +787,7 @@ test('review with no args reviews current branch against default', async t => {
 test('review with default branch as target reviews current branch against it', async t => {
 	let diffArgs: string[] = [];
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			diffArgs = args;
@@ -773,7 +818,7 @@ test('review surfaces truncation info when diff exceeds limit', async t => {
 
 	let userMessage = '';
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return bigDiff;
@@ -783,6 +828,7 @@ test('review surfaces truncation info when diff exceeds limit', async t => {
 	});
 
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages: Message[]) => {
 			userMessage = (messages[1]?.content as string) || '';
 			return {
@@ -820,6 +866,7 @@ test('review uses fallback prompt when loadPrompt returns fallback', async t => 
 	let systemPrompt = '';
 
 	const client = {
+		getProviderConfig: () => ({config: {}}),
 		chat: async (messages: Message[]) => {
 			systemPrompt = (messages[0]?.content as string) || '';
 			return {
@@ -834,7 +881,7 @@ test('review uses fallback prompt when loadPrompt returns fallback', async t => 
 		},
 	};
 
-	const command = createReviewCommand({
+	const command = createReviewView({
 		execGit: async args => {
 			if (args[0] === 'rev-parse' || args[0] === 'remote') return '';
 			return 'diff --git a/file.ts b/file.ts\n+const x = 1;';
@@ -855,8 +902,60 @@ test('review uses fallback prompt when loadPrompt returns fallback', async t => 
 	t.is(systemPrompt, fallbackPrompt);
 });
 
+test('review activity needs no client or Git and reports when no review exists', async t => {
+	const command = createReviewView({
+		execGit: async () => {
+			throw new Error('git must not run for /review activity');
+		},
+		getCurrentBranch: async () => 'feature',
+		getDefaultBranch: async () => 'main',
+	});
+
+	const empty = await command.handler(['activity'], baseMessages, {
+		...testMetadata,
+		client: undefined,
+	});
+	const {lastFrame} = renderWithTheme(empty as React.ReactElement);
+	t.regex(stripAnsi(lastFrame() ?? ''), /No review activity in this session yet/);
+
+	const extra = await command.handler(['activity', 'now'], baseMessages, testMetadata);
+	const {lastFrame: usageFrame} = renderWithTheme(extra as React.ReactElement);
+	t.regex(stripAnsi(usageFrame() ?? ''), /Usage: \/review activity/);
+});
+
+test('review activity renders the latest saved review expanded', async t => {
+	const store = new ReviewActivityStore();
+	store
+		.begin({source: 'agent', name: 'finder', summary: 'Looking for defects'})
+		.complete('Finished (2 model calls, 1 tool call)');
+	store.finish('completed');
+	const command = createReviewView({
+		execGit: async () => '',
+		getCurrentBranch: async () => 'feature',
+		getDefaultBranch: async () => 'main',
+	});
+	const result = await command.handler(
+		['activity'],
+		[
+			...baseMessages,
+			createReviewMessage({
+				report: 'report',
+				tier: 'Grounded',
+				status: 'incomplete',
+				activity: store.toSummary(),
+			}),
+		],
+		testMetadata,
+	);
+	const {lastFrame} = renderWithTheme(result as React.ReactElement);
+	const frame = stripAnsi(lastFrame() ?? '');
+	t.true(frame.includes('Grounded review · incomplete · 1 agent'));
+	t.true(frame.includes('Looking for defects'));
+	t.true(frame.includes('Finished (2 model calls, 1 tool call)'));
+});
+
 async function runBaseReview(fixture: ReturnType<typeof createGitHubFixture>) {
-	const command = createReviewCommand({
+	const command = createReviewView({
 		...fixture.dependencies,
 		loadPrompt: () => 'review prompt',
 	});

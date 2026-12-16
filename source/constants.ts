@@ -72,15 +72,23 @@ export const MAX_SESSION_NAME_LENGTH = 100;
  * shared with the builder so the two cannot drift.
  */
 export const BASH_OUTPUT_PREFIX = 'Bash command output:';
+export const ARCHITECT_REVERT_NOTICE_PREFIX =
+	'[The changes from your previous turn were reverted and are no longer on disk.';
+export const COMPACTION_RETRY_NOTICE =
+	'Context has been compacted. Please continue with the task.';
 
 // === LIMITS ===
 export const MAX_CHECKPOINT_FILES = 50;
+// The daemon saves a checkpoint before every triggered run; only the newest
+// ones are kept.
+export const MAX_TRIGGER_CHECKPOINTS = 20;
 export const MAX_TIMELINE_ENTRIES = 50;
 export const MAX_TIMELINE_SESSIONS = 20;
 export const MAX_TIMELINE_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_FIND_FILES_RESULTS = 100;
 export const MAX_SEARCH_RESULTS = 100;
 export const MAX_PROMPT_HISTORY_SIZE = 100;
+export const MAX_WEB_SEARCH_RESULTS = 20;
 export const MAX_WEB_SEARCH_QUERY_LENGTH = 500;
 
 // === DEFAULTS ===
@@ -103,15 +111,17 @@ export const FILE_READ_PREVIEW_LINES = 250;
 // context on every subsequent turn).
 export const FILE_MENTION_INLINE_MAX_LINES = 250;
 export const FILE_MENTION_PREVIEW_LINES = 40;
+export const MAX_DIRECTORY_ENTRIES = 200;
+export const MAX_DIRECTORY_MENTION_DEPTH = 3;
 
 export const CHARS_PER_TOKEN_ESTIMATE = 4;
 export const MAX_LINE_LENGTH_CHARS = 10_000; // Lines longer than this are likely minified/binary
+export const BINARY_DETECTION_CHUNK_CHARS = 8_000; // A NUL byte in this leading chunk marks a file as binary (git scans the first 8,000 bytes; this scans decoded characters)
 export const EMPTY_CONTENT_MARKER = '[file is empty]';
 
 // === TERMINAL AND UI ===
 export const PATH_LENGTH_NARROW_TERMINAL = 30;
 export const PATH_LENGTH_NORMAL_TERMINAL = 60;
-export const TABLE_COLUMN_MIN_WIDTH = 10;
 export const WIZARD_ROW_CHROME_CHARS = 10;
 export const MIN_PATH_BUDGET_CHARS = 10;
 
@@ -127,6 +137,7 @@ export const TIPS = [
 	'Use @ followed by a file path to add that file to context.',
 	'Use /explorer to browse project files and add them to context.',
 	'Run /checkpoint create before a risky refactor so you can restore it later.',
+	'Run /plans to see plan-graph progress and which task is ready next.',
 	'Run /compact --preview to inspect a context compression before applying it.',
 	'Run /copy to copy the last assistant response to your clipboard.',
 	'Run /usage to see how much of the current model context is in use.',
@@ -157,6 +168,13 @@ export const TRUNCATION_OUTPUT_LIMIT = 2000;
 // The cap is intentionally higher than the Bash preview limit so normal file
 // reads and search results remain useful while unbounded tools stay bounded.
 export const MAX_TOOL_RESULT_CHARS = 20_000;
+// Per-file cap for AGENTS.md rules loaded into a prompt. A large nested file
+// can otherwise consume a small model's context the moment its folder is read.
+export const MAX_AGENTS_MD_FILE_CHARS = 32_000;
+// Whole nested layer cap. Discovery can span a monorepo, and that section is
+// re-sent on every request, so a dozen packages must not add up to an unbounded
+// prompt. The closest files are kept when the budget is exceeded.
+export const MAX_AGENTS_MD_NESTED_TOTAL_CHARS = 64_000;
 export const TRUNCATION_DESCRIPTION_LENGTH = 100;
 // Rows of tool output shown in the transcript; `/expand <n>` prints the rest.
 export const TOOL_OUTPUT_DISPLAY_LINES = 20;
@@ -170,7 +188,25 @@ export const DELAY_COMMAND_COMPLETE_MS = 100;
 export const INTERVAL_BASH_PROGRESS_MS = 500;
 export const BASH_OUTPUT_PREVIEW_LENGTH = 150;
 export const TIMEOUT_BASH_DEFAULT_MS = 120_000;
+// Per-stream budget. Foreground commands keep this much from the start plus a
+// separate tail window, so a flood still ends with its useful summary; background
+// jobs keep this much of the latest output instead, read via `bash_output`.
 export const BASH_MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
+// Tail window kept alongside the head cap for foreground commands. Comfortably
+// larger than the most any consumer of the collected output asks for
+// (MAX_TOOL_RESULT_CHARS), so a command's ending survives the later cut.
+export const BASH_MAX_OUTPUT_TAIL_BYTES = 256 * 1024;
+// How long execute_bash waits for a background job's first output before
+// returning the job id. Long enough for a server to print its startup banner,
+// short enough that the model is not blocked.
+export const BASH_BACKGROUND_START_DELAY_MS = 1000;
+// Completed background jobs are kept so their last output can still be read.
+// Past this many, the oldest completed jobs are dropped.
+export const BASH_BACKGROUND_MAX_RETAINED_JOBS = 20;
+// How much of a job's retained stdout/stderr `/jobs <id>` shows. The tail is
+// bounded independently of the model's `bash_output` cursor so inspection
+// cannot flood the TUI or consume output the model still needs.
+export const BASH_JOB_PEEK_OUTPUT_LIMIT = 2000;
 
 // === FILE SCANNER ===
 export const MAX_FILES_TO_SCAN = 1000;
@@ -194,6 +230,14 @@ export const CACHE_FILE_LIST_TTL_MS = 5000;
 
 // === FETCH URL ===
 export const MAX_URL_CONTENT_BYTES = 100_000; // ~100 KB
+
+// === CLI RUN ===
+// Most piped stdin `nanocoder run` will read into the prompt. Matches the
+// fetch_url cap: ~25k tokens, enough for a large diff or test log without
+// one pipe filling a small local model's context window.
+//
+// Counted in characters, not bytes: ~100 KB of ASCII, more for text that is not.
+export const MAX_STDIN_PROMPT_CHARS = 100_000;
 
 // === AI SDK ===
 export const MAX_TOOL_STEPS = 10;
@@ -220,6 +264,17 @@ export const MAX_MALFORMED_RETRIES = 2;
 // or allow another window; non-interactive and headless runs, which have nobody
 // to ask, stop with an actionable error.
 export const MAX_REPEATED_TOOL_CALLS = 3;
+// Default for `nanocoder.retries.maxCycleTurns` (see source/config/index.ts):
+// how many turns of a repeating 2- or 3-call pattern are tolerated. A model
+// that alternates two edits, or rotates three reads, never repeats the same
+// signature twice in a row, so `maxRepeatedToolCalls` cannot see it. Six turns
+// is three rounds of an A,B cycle or two of an A,B,C one.
+export const MAX_CYCLE_TURNS = 6;
+// Default for `nanocoder.retries.maxFailuresPerTarget`: how many times in a row
+// the same tool may fail on the same path before the loop intervenes. Small
+// models rewrite the arguments each time instead of re-reading the file, so the
+// call signature differs and the repeat guard stays quiet.
+export const MAX_FAILURES_PER_TARGET = 3;
 // Default for `nanocoder.retries.maxTruncatedTurns` (see
 // source/config/index.ts): how many consecutive content-only turns cut off at
 // the provider's output-token limit we'll ask the model to continue through

@@ -9,12 +9,16 @@
 	const artifactLinks = document.getElementById('artifact-links');
 	const contextChipsContainer = document.getElementById('context-chips');
 	const contextChipsClearBtn = document.getElementById('context-chips-clear');
+	const pendingChangesContainer = document.getElementById('pending-changes-container');
 	const addMenuBtn = document.getElementById('add-menu-btn');
 	const addMenuDropdown = document.getElementById('add-menu-dropdown');
 
 	// [{path, name, kind: 'file'|'folder', agentEdited?: boolean}]. Entries the
 	// agent contributed are flagged so submitMessage can leave them out.
 	let attachedPaths = [];
+	let pendingChanges = [];
+	let pendingChangesDismissed = false;
+	let pendingChangesCollapsed = false;
 
 	// ── @ mention autocomplete state ────────────────────────
 	const mentionDropdown = document.getElementById('mention-dropdown');
@@ -51,8 +55,8 @@
 
 	let showTokenUsage = false;
 
-	// Highlight fenced code in every marked.parse() below: streaming text,
-	// finished text and thought bubbles.
+	// Highlight fenced code and keep raw HTML inert in every marked.parse()
+	// below: streaming text, finished text, user messages and thought bubbles.
 	globalThis.NanocoderMarkdownHighlight.configureMarkdown(globalThis.marked, globalThis.hljs);
 
 	// ── Slash command autocomplete state ────────────────────
@@ -582,7 +586,7 @@
 
 		const timeEl = document.createElement('span');
 		timeEl.className = 'timestamp leading-none';
-		timeEl.textContent = sentAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+		timeEl.textContent = sentAt ? sentAt.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}) : '';
 
 		if (role === 'user') {
 			footer.className = 'message-footer flex h-5 items-center mt-2.5 text-xs text-vscode-fg opacity-60 self-end';
@@ -1760,6 +1764,126 @@
 		syncSendStopButton();
 	}
 
+	function renderPendingChanges() {
+		pendingChangesContainer.innerHTML = '';
+
+		if (pendingChanges.length === 0 || pendingChangesDismissed) {
+			pendingChangesContainer.classList.add('hidden');
+			return;
+		}
+
+		pendingChangesContainer.classList.remove('hidden');
+
+		const card = document.createElement('div');
+		card.className = 'pending-changes-card';
+
+		pendingChangesContainer.appendChild(card);
+
+		const header = document.createElement('div')
+		header.className = 'pending-changes-header';
+
+		const title = document.createElement('span');
+		title.textContent = 'Pending changes';
+
+		const actions = document.createElement('div');
+		actions.className = 'pending-changes-actions';
+
+		const chevron = document.createElement('span');
+		chevron.textContent = pendingChangesCollapsed ? '▸' : '▾';
+		chevron.style.fontSize = '1.1em';
+
+		const dismissButton = document.createElement('button');
+		dismissButton.className = 'pending-changes-dismiss';
+		dismissButton.textContent = 'X';
+		dismissButton.title = 'Dismiss';
+
+		dismissButton.addEventListener('click', (event) => {
+			event.stopPropagation();
+			pendingChangesDismissed = true;
+			renderPendingChanges();
+		});
+
+		actions.appendChild(chevron);
+		actions.appendChild(dismissButton);
+
+		header.appendChild(title);
+		header.appendChild(actions);
+
+		card.appendChild(header);
+
+		const content = document.createElement('div');
+		content.className = 'pending-changes-content';
+		card.appendChild(content);
+
+		content.classList.toggle('hidden', pendingChangesCollapsed);
+
+		header.addEventListener('click', () => {
+			pendingChangesCollapsed = !pendingChangesCollapsed;
+			content.classList.toggle('hidden', pendingChangesCollapsed);
+			chevron.textContent = pendingChangesCollapsed ? '▸' : '▾';
+		});
+
+		for (const change of pendingChanges) {
+			const row = document.createElement('div');
+			row.className = 'pending-change-row';
+
+			const fileName = document.createElement('span');
+			fileName.className = 'pending-change-file';
+			fileName.textContent = basename(change.filePath);
+
+			const stats = document.createElement('span');
+			stats.className = 'pending-change-stats';
+
+			const additionsSpan = document.createElement('span');
+			additionsSpan.className = 'pending-change-additions';
+			additionsSpan.textContent = `+${change.additions}`;
+
+			const deletionsSpan = document.createElement('span');
+			deletionsSpan.className = 'pending-change-deletions';
+			deletionsSpan.textContent = ` -${change.deletions}`;
+
+			stats.appendChild(additionsSpan);
+			stats.appendChild(deletionsSpan);
+
+			row.appendChild(fileName);
+			row.appendChild(stats);
+
+			row.addEventListener('click', () => {
+				vscode.postMessage({
+					type: 'showDiff',
+					toolCallId: change.toolCallId,
+					filePath: change.filePath,
+				});
+			});
+
+			content.appendChild(row);
+			
+		}
+		
+	}
+
+	function removeResolvedPendingChange(update) {
+		const toolCallId = update?.toolCallId || (update?.toolCall && update.toolCall.toolCallId);
+
+		if (!toolCallId) return;
+
+		const state = resolveEditCardState(update);
+
+		if (!isSettled(state.status)) return;
+
+		const hasPendingChange = pendingChanges.some(
+			change => change.toolCallId === toolCallId,
+		);
+
+		if (!hasPendingChange) return;
+
+		pendingChanges = pendingChanges.filter(
+			change => change.toolCallId !== toolCallId,
+		);
+
+		renderPendingChanges();
+	}
+
 	if (composerBox) {
 		const handleDrag = (e) => {
 			e.preventDefault();
@@ -1856,7 +1980,7 @@
 			.join('\n\n');
 	}
 
-	function appendMessage(content, role, images = undefined, id = undefined) {
+	function appendMessage(content, role, images = undefined, id = undefined, sentAt = new Date()) {
 		const welcome = document.querySelector('.welcome-message');
 		if (welcome) welcome.remove();
 		const loader = document.getElementById('session-loader');
@@ -1999,7 +2123,7 @@
 		wrapper.appendChild(createMessageFooter(
 			() => content,
 			role,
-			new Date(),
+			sentAt,
 			role === 'user' ? '' : lastUserPromptText,
 			role === 'user' ? undefined : lastUserPromptImages
 		));
@@ -2051,7 +2175,7 @@
 		}
 	}
 
-	function appendChunk(textChunk) {
+	function appendChunk(textChunk, sentAt = new Date()) {
 		if (!currentTurnEl || !currentTextEl) {
 			// First chunk for this turn
 			const wrapper = document.createElement('div');
@@ -2083,7 +2207,7 @@
 				const footer = createMessageFooter(
 					() => footer.dataset.rawText || '',
 					'agent',
-					new Date(),
+					sentAt,
 					lastUserPromptText,
 					lastUserPromptImages
 				);
@@ -2316,6 +2440,12 @@
 				// the previous one touched.
 				attachedPaths = attachedPaths.filter(a => !a.agentEdited);
 				renderChips();
+				// The card lists edits waiting on approval in the conversation that just
+				// ended, so it starts empty in the next one.
+				pendingChanges = [];
+				pendingChangesDismissed = false;
+				pendingChangesCollapsed = false;
+				renderPendingChanges();
 				turnCancelled = false;
 				agentTurnId = 0;
 				turnStartedAt = 0;
@@ -2388,6 +2518,26 @@
 				break;
 			case 'acpUpdate':
 				handleAcpUpdate(message.update);
+				break;
+			case 'pendingChangeAdded':
+				pendingChangesDismissed = false;
+
+				// The same action announced twice replaces itself. Two separate actions on
+				// one file stay separate, since each may still be waiting for approval.
+				pendingChanges = pendingChanges.filter(
+					change =>
+						change.toolCallId !== message.toolCallId ||
+						change.filePath !== message.filePath
+				);
+
+				pendingChanges.push({
+					toolCallId: message.toolCallId,
+					filePath: message.filePath,
+					additions: message.additions,
+					deletions: message.deletions,
+				});
+
+				renderPendingChanges();
 				break;
 			case 'permissionRequested':
 				handlePermissionRequested(message.toolCallId, message.toolCall, message.options);
@@ -2653,6 +2803,12 @@
 		syncLastAgentRawText();
 	}
 
+	/** A replayed message says when it was sent: null when that was never saved, undefined for a live one. */
+	function replayedSentAt(update) {
+		const value = update._meta?.['nanocoder/sentAt'];
+		return typeof value === 'number' ? new Date(value) : value;
+	}
+
 	function handleAcpUpdate(payload) {
 		if (!payload) return;
 		const update = payload.update ? payload.update : payload;
@@ -2662,7 +2818,7 @@
 				endCurrentTextBlock();
 				if (update.content.text) {
 					if (!consumePendingUserText(update.content.text)) {
-						appendMessage(update.content.text, 'user');
+						appendMessage(update.content.text, 'user', undefined, undefined, replayedSentAt(update));
 					}
 				}
 			}
@@ -2673,7 +2829,7 @@
 			currentWorkSummary?.endActivityGroup();
 			if (update.content && update.content.text) {
 				stopVisualLoader();
-				appendChunk(update.content.text);
+				appendChunk(update.content.text, replayedSentAt(update));
 			}
 			const replayedUsage = update._meta && update._meta['nanocoder/response-usage'];
 			if (replayedUsage) {
@@ -3693,6 +3849,8 @@
 	function handleToolCallUpdate(update) {
 		const toolCallId = update.toolCallId || (update.toolCall && update.toolCall.toolCallId);
 		if (!toolCallId) return;
+
+		removeResolvedPendingChange(update);
 
 		const existingCard = document.getElementById(`tool-card-${toolCallId}`);
 		// A card the user can already see keeps taking updates in the turn that

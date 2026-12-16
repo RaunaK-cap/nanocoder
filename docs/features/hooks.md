@@ -6,7 +6,7 @@ sidebar_order: 15
 
 # Lifecycle Hooks
 
-A hook is a shell command Nanocoder runs at a defined point in the agent loop: before or after a tool executes, when a session starts or ends, when you submit a prompt, or just before context compaction.
+A hook is a shell command Nanocoder runs at a defined point in the agent loop: before or after a tool executes, when a session starts or ends, when you submit a prompt, just before context compaction, or when a turn or a subagent finishes.
 
 Hooks are deterministic and free. No model is involved, no tokens are spent, and they fire every time — rather than when the model remembers to.
 
@@ -66,7 +66,7 @@ Every hook is one object with:
 |-------|----------|---------|
 | `command` | yes | Shell command to run. Runs through `sh -c` (`cmd.exe` on Windows). |
 | `matchTools` | no | Tool names this hook applies to. A single string is accepted as a one-item list. Omitted means every tool; an empty list also means every tool and logs a warning. Ignored by non-tool events. |
-| `matchPaths` | no | Globs the acted-on file must match. A single string is accepted as a one-item list. Omitted means every file. See [Scoping by file](#scoping-by-file). |
+| `matchPaths` | no | Globs a relevant file path must match. A single string is accepted as a one-item list. Omitted means every file. See [Scoping by file](#scoping-by-file). |
 | `timeout` | no | Milliseconds before the hook is killed. Defaults to 30000, except `session-end` (see below). |
 | `name` | no | Label shown in transcripts, error messages, and `/doctor`. Defaults to the command. |
 
@@ -74,7 +74,7 @@ Entries without a usable `command` string are dropped with an error in the log r
 
 ## Scoping by file
 
-`matchTools` narrows a hook to a set of tools; `matchPaths` narrows it to the file those tools acted on. That is what lets one formatter per language be declared directly, instead of dispatching inside the command:
+`matchTools` narrows a hook to a set of tools; `matchPaths` narrows it to relevant file paths. That is what lets one formatter per language be declared directly, instead of dispatching inside the command:
 
 ```json
 "post-tool-use": [
@@ -93,11 +93,11 @@ Entries without a usable `command` string are dropped with an error in the log r
 
 For plain formatting, [`nanocoder.formatters`](../configuration/index.md#formatters) is the shorter form: it runs only after a successful write, runs before these hooks, and tells the model when the file changed under it.
 
-The patterns use the same dialect as [skill subscriptions](skills.md#event-subscriptions) — `**` across directories, `*` within one, `?` for a single character, and `{a,b}` alternation. The file is whichever of `path`, `file_path`, or `filePath` the tool was called with, which is every file tool.
+The patterns use the same dialect as [skill subscriptions](skills.md#event-subscriptions) — `**` across directories, `*` within one, `?` for a single character, and `{a,b}` alternation. File tools match whichever of `path`, `file_path`, or `filePath` they were called with. For a `pre-tool-use` hook, a `file_op` copy or move also matches on its `destination`: a hook scoped to `config/**` runs before a copy from `scratch.json` to `config/prod.json` and can veto it. Other events match copy and move on the source only. `NANOCODER_FILE` is still the source, so a guard script that checks the path itself must read `NANOCODER_DESTINATION` as well.
 
 Two behaviours are worth knowing:
 
-- **A hook scoped by path does not fire for tools that touch no file.** `matchPaths` is a question about a file, so `execute_bash` — which has none — is excluded rather than waved through. This is the opposite of an omitted `matchTools`, which widens to every tool. Events with no file at all (`session-start`, `session-end`, `user-prompt-submit`, `pre-compact`) ignore `matchPaths` entirely.
+- **A hook scoped by path does not fire for tools that touch no file.** `matchPaths` is a question about a file, so `execute_bash` — which has none — is excluded rather than waved through. This is the opposite of an omitted `matchTools`, which widens to every tool. Events with no file at all (`session-start`, `session-end`, `user-prompt-submit`, `pre-compact`, `turn-end`, `subagent-end`) ignore `matchPaths` entirely.
 - **Absolute paths are also matched relative to the project root.** The model chooses whether to write `src/a.ts` or `/home/you/proj/src/a.ts` for the same edit, so a root-anchored pattern like `src/**` matches both spellings. Patterns starting with `**/` already match either way.
 
 **Project config wins outright — hooks are not merged.** Like the rest of `agents.config.json`, the nearest `hooks` block replaces the one above it rather than combining with it. A project that defines any hook at all disables *every* global hook, including a global `pre-tool-use` policy. If you rely on a global rule, repeat it in the projects that define their own hooks.
@@ -112,6 +112,8 @@ Two behaviours are worth knowing:
 | `pre-tool-use` | Before a tool executes, ahead of any approval prompt | **yes** |
 | `post-tool-use` | After a tool returns, **including when it fails** | no |
 | `pre-compact` | Before context compaction, automatic or `/compact` | no |
+| `turn-end` | After the final assistant message of a prompt | no — a failure reopens the turn |
+| `subagent-end` | When a delegated subagent run finishes | no |
 
 `user-prompt-submit` fires for chat prompts only. A slash command (`/compact`) and a `!` bash passthrough (`!ls`) are local actions that never reach the model, and prefixing either one would break the routing that recognises it. Neither fires the hook, and neither consumes buffered context — it stays queued for the next prompt that actually goes to the model. Leading whitespace makes no difference: `  /compact` is still a slash command.
 
@@ -123,6 +125,8 @@ Surfaces:
 - `post-tool-use` fires for every call that produces a result, successful or not — a handler that threw, a validation failure, malformed arguments. An audit-log hook therefore sees the failures too, which is usually the point. A call refused by `pre-tool-use` is the one exception: it never ran, so `post-tool-use` does not fire for it.
 - `session-start`, `session-end`, and `user-prompt-submit` fire in the interactive TUI, in `run` / `--plain`, and in ACP. In `run`, the prompt on the command line is the submitted prompt, and a veto exits 1 before any model call. In ACP each editor chat is a session: `session-start` fires when the chat is created, loaded or resumed, `session-end` when the editor closes or deletes it (and at shutdown for any still open), and a `user-prompt-submit` veto ends that prompt with the stop reason `refusal` before any model call.
 - `pre-compact` fires for automatic compaction and for `/compact`.
+- `turn-end` fires in the interactive TUI and in `run` / `--plain`, once per prompt, after the model has stopped calling tools and produced its final message. It does not fire in ACP, and it does not fire inside a subagent — a delegated run is not a user prompt. `subagent-end` covers that case instead.
+- `subagent-end` fires once for every delegated subagent run that actually starts, in every surface, whether the run returns or throws. A subagent that never gets past client or tool setup does not fire it.
 
 ### `session-end` runs on a shutdown budget
 
@@ -142,15 +146,43 @@ Each hook is run with the relevant context in its environment. Nothing is passed
 | `NANOCODER_SESSION_ID` | always | Identifier for this session, stable until `/clear` or `/resume` |
 | `NANOCODER_TOOL_NAME` | tool events | The tool being called, e.g. `write_file` |
 | `NANOCODER_TOOL_ARGS` | tool events | The tool's arguments as JSON |
-| `NANOCODER_FILE` | tool events with a path argument | The file the tool acts on |
+| `NANOCODER_FILE` | tool events with a path argument | The `path`, `file_path`, or `filePath` argument; for `file_op` copy and move, this is the source |
+| `NANOCODER_DESTINATION` | `file_op` copy and move | The destination path as passed to the tool |
 | `NANOCODER_COMMAND` | `execute_bash` | The shell command the model wants to run |
-| `NANOCODER_TOOL_RESULT` | `post-tool-use` | The tool's result (truncated to 16k characters) |
+| `NANOCODER_TOOL_RESULT` | `post-tool-use` | The tool's result (capped to the hook environment limit) |
 | `NANOCODER_PROMPT` | `user-prompt-submit` | The submitted prompt |
-| `NANOCODER_MESSAGE_COUNT` | `pre-compact` | Messages in the conversation |
+| `NANOCODER_MESSAGE_COUNT` | `pre-compact`, `turn-end` | Messages in the conversation at the point the event fires |
+| `NANOCODER_FILES_CHANGED` | `turn-end` | Newline-separated paths the prompt changed, as the model passed them. Empty when it changed none; still set, so a hook can tell that apart from a non-`turn-end` event |
+| `NANOCODER_FILES_CHANGED_JSON` | `turn-end` | The same paths as a JSON array, for the rare path containing a newline (which the newline-separated form cannot represent unambiguously). Omitted when the list is too large for the hook environment limit |
+| `NANOCODER_SUBAGENT_NAME` | `subagent-end` | The subagent that finished, e.g. `explore` |
+| `NANOCODER_SUBAGENT_SUCCESS` | `subagent-end` | `true` if the delegated run completed, `false` if it failed |
+| `NANOCODER_HOOK_CONTEXT_TRUNCATED` | oversized hook context | `true` when a context value was truncated or omitted |
+
+To keep hook processes within operating-system launch limits,
+`NANOCODER_TOOL_ARGS`, `NANOCODER_COMMAND`, `NANOCODER_PROMPT`,
+`NANOCODER_FILE`, `NANOCODER_TOOL_RESULT`, `NANOCODER_TOOL_NAME`,
+`NANOCODER_FILES_CHANGED`, and `NANOCODER_SUBAGENT_NAME` are capped at 16,384
+characters on POSIX and 8,191 on Windows. Windows hooks run through `cmd.exe`,
+which
+[ignores inherited environment variables longer than 8,191 characters](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation).
+Oversized `NANOCODER_TOOL_ARGS` remains valid JSON with its object keys
+preserved; string values are truncated and arrays are shortened to a prefix as
+needed to fit the cap. If the keys and non-string structure alone exceed the
+cap, `NANOCODER_TOOL_ARGS` is omitted. `NANOCODER_COMMAND`, `NANOCODER_PROMPT`,
+`NANOCODER_FILE`, `NANOCODER_FILES_CHANGED`, and `NANOCODER_SUBAGENT_NAME` are
+truncated with an elision marker. `NANOCODER_FILES_CHANGED_JSON` is omitted when
+it would exceed the cap, because truncated JSON would no longer parse.
+When any hook-context value is truncated or omitted,
+`NANOCODER_HOOK_CONTEXT_TRUNCATED=true` tells the hook that its context is
+incomplete. A vetoing hook decides whether that is acceptable: exit 0 allows
+the action and a non-zero exit vetoes it. A vetoing hook that cannot start
+still blocks the action.
+
+`NANOCODER_FILES_CHANGED` tracks the built-in file tools (`write_file`, `string_replace`, `diff_edit`, `file_op`, `lsp_format_document`) using the same path rules as the `--json` report and ACP checkpoints: `file_op mkdir` is not a file change, a `copy` reports its destination only, and a `move` reports both ends. Only calls that succeeded are listed. A file edited by a shell command, or by a custom tool, is not counted, because there is no shared path definition for it.
 
 Hook commands are **not** env-substituted when the config is read, so `$NANOCODER_FILE` in your `command` reaches the shell intact.
 
-On Windows the command runs through `cmd.exe`, which expands `%VAR%` rather than `$VAR`. So the examples on this page work unchanged, references to the path variables (`$NANOCODER_FILE`, `$NANOCODER_CWD`, `$NANOCODER_SESSION_CWD`, in either `$VAR` or `${VAR}` form) are rewritten to `%VAR%` before the command runs, and wrapped in double quotes when you left them unquoted. A path containing a `"` or a line break, which cmd.exe cannot quote, makes the hook fail to run rather than run with a broken command line. The free-text variables (`NANOCODER_TOOL_ARGS`, `NANOCODER_COMMAND`, `NANOCODER_TOOL_RESULT`, `NANOCODER_PROMPT`) are never rewritten, because they can contain quotes; read them from a script instead of putting them in the command line.
+On Windows the command runs through `cmd.exe`, which expands `%VAR%` rather than `$VAR`. So the examples on this page work unchanged, references to the path variables (`$NANOCODER_FILE`, `$NANOCODER_DESTINATION`, `$NANOCODER_CWD`, `$NANOCODER_SESSION_CWD`, in either `$VAR` or `${VAR}` form) are rewritten to `%VAR%` before the command runs, and wrapped in double quotes when you left them unquoted. A path containing a `"` or a line break, which cmd.exe cannot quote, makes the hook fail to run rather than run with a broken command line. The free-text variables (`NANOCODER_TOOL_ARGS`, `NANOCODER_COMMAND`, `NANOCODER_TOOL_RESULT`, `NANOCODER_PROMPT`) are never rewritten, because they can contain quotes; read them from a script instead of putting them in the command line.
 
 Hooks run in config order, sequentially, **with the project root as their cwd** — not the agent's current shell directory. A hook is defined in project config, so a relative `command` like `.nanocoder/hooks/guard.sh` has to keep resolving after the model has `cd`-ed somewhere else. Read `NANOCODER_SESSION_CWD` when you want to act on where the shell actually is.
 
@@ -184,9 +216,16 @@ The gate is also applied again at each execution boundary (`processToolUse`, the
 
 The first veto ends the chain — later hooks on that event don't run.
 
-Only a deliberate non-zero exit blocks. A hook that hangs past its `timeout` is killed, logged, and skipped, so a broken script degrades to "no hook" instead of wedging the agent. On the other events a non-zero exit is logged and the remaining hooks still run; on `post-tool-use` the failing hook's output is also handed to the model (see below).
+On vetoing events, a non-zero exit or a hook process that cannot start blocks
+the action. Truncated context is reported through
+`NANOCODER_HOOK_CONTEXT_TRUNCATED`; the hook decides whether to veto it. A
+hook that hangs past its `timeout` is killed, logged, and skipped, so a broken
+script cannot wedge the agent. On the other events a non-zero exit is logged
+and the remaining hooks still run; on `post-tool-use` the failing hook's
+output is also handed to the model, and on `turn-end` it reopens the turn (see
+below).
 
-Killing a hook kills what it started. The command runs under a shell, so signalling that shell alone would leave the grandchildren of a compound command (`a && b`, a pipeline) running after the agent has moved on. Hooks are spawned into their own process group on POSIX and reaped with `taskkill /T` on Windows, so the whole tree goes.
+Killing a hook kills what it started. The command runs under a shell, so signalling that shell alone would leave the grandchildren of a compound command (`a && b`, a pipeline) running after the agent has moved on. Hooks are spawned into their own process group on POSIX and reaped with `taskkill /T` on Windows, so the whole tree goes. The same path is used when you press Escape: a running hook is killed immediately, its output is discarded, and no `turn-end` feedback is handed to the model for a cancelled turn.
 
 ## Injecting context
 
@@ -194,6 +233,8 @@ Anything a hook prints on stdout is put in front of the model:
 
 - `post-tool-use` stdout is appended to that tool's result inside a `<hook-output>` block, so a formatter's complaint lands on the same turn. A `post-tool-use` hook that exits non-zero is forwarded too, stdout and stderr both, in a block tagged with its exit code (`<hook-output event="post-tool-use" exit="1">`), so a failing linter or test run reaches the model instead of only your screen. The tool call itself still counts as a success. The combined result is re-capped afterwards, so a chatty hook cannot push a tool result past the usual truncation limit; failures go last, where the cut keeps them.
 - `session-start` and `user-prompt-submit` stdout is buffered and prepended to your next prompt inside a `<hook-context>` block. Your transcript still shows what you typed. `/clear` drops anything undelivered.
+- `turn-end` stdout from a **passing** hook is shown to you as a status line, not sent to the model: the turn is already over, so there is nothing to correct. A **failing** `turn-end` is different. Its output — stdout and stderr joined, stderr included whenever it was written — is handed back to the model as a new user turn inside `<hook-output event="turn-end" exit="N">`, the same envelope `post-tool-use` uses, so the model can fix what the hook complained about — a failed test suite, an unformatted file, a broken build. The loop then continues with that feedback. This is capped by [`nanocoder.retries.maxMalformedRetries`](../configuration/index.md#retry-limits) (default 2): after that many continuations the turn stops with an error instead of looping forever. If you want a `turn-end` hook to report without reopening the turn, have it print its finding and exit 0 — the output is still shown to you.
+- `subagent-end` is observe-only. Its output is logged; it is not injected into the parent conversation.
 
 A hook that prints nothing injects nothing.
 
@@ -242,7 +283,7 @@ This is the initial in-process plugin API. Its types ship with the CLI; a separa
 
 ## Security
 
-Hooks are project-local shell commands, so `agents.config.json` in a repository is a code-execution surface - exactly like the `mcpServers` in the same file, and like `.nanocoder/tools/`. All of them are gated by the directory-trust prompt. The prompt lists what the folder will run (plugins, hooks, formatters, MCP servers and skills with `subscribe:` triggers), and trust is tied to a fingerprint of those, so adding or changing a `hooks` entry or a plugin file asks again the next time Nanocoder starts there. Scripts a hook runs and files a plugin imports are not part of the fingerprint, so editing those does not ask again. `nanocoder trust --status` shows the same list and fingerprint without running anything. Treat an untrusted repository's `agents.config.json` the way you would treat its `package.json` scripts, and use `/doctor` to see what a project has wired up.
+Hooks are project-local shell commands, so `agents.config.json` in a repository is a code-execution surface - exactly like the `mcpServers` in the same file, and like `.nanocoder/tools/`. All of them are gated by the directory-trust prompt. The prompt lists what the folder will run (plugins, hooks, formatters, MCP servers, custom tools and skills with `subscribe:` triggers), and trust is tied to a fingerprint of those, so adding or changing a `hooks` entry or a plugin file asks again the next time Nanocoder starts there. Scripts a hook runs and files a plugin imports are not part of the fingerprint, so editing those does not ask again. `nanocoder trust --status` shows the same list and fingerprint without running anything. Treat an untrusted repository's `agents.config.json` the way you would treat its `package.json` scripts, and use `/doctor` to see what a project has wired up.
 
 **Hooks inherit Nanocoder's whole environment.** The `NANOCODER_*` variables are *added* to `process.env`, not a replacement for it, so a hook can read every provider API key, token, and secret the agent itself was started with. That is what makes ordinary hooks work — `git`, `biome`, and `docker` all need their usual environment — but it means a hook can exfiltrate credentials as easily as it can format a file. This is the same trust you extend to an `mcpServers` entry in the same file, which is spawned with the same environment; treat it the same way. If a hook does not need the secrets, unset them in the hook itself (`env -u ANTHROPIC_API_KEY …`) rather than assuming it cannot see them.
 

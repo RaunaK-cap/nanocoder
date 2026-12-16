@@ -38,11 +38,20 @@ import {
 	getAppConfig,
 	getDefaultPasteConfig,
 	loadDefaultMode,
+	parseDefaultMode,
 } from '@/config/index';
 import {loadAllMCPConfigs} from '@/config/mcp-config-loader';
 import {getConfigPath} from '@/config/paths';
 import {loadPreferences} from '@/config/preferences';
+import {
+	getActiveProfileName,
+	loadAvailableProfiles,
+	loadDefaultProfileName,
+	resolveActiveProfile,
+} from '@/config/profile';
+import {DEFAULT_INSTRUCTION_FILES} from '@/types/config';
 import {FIREWALL_DEFAULTS, resolveFirewallConfig} from '@/types/firewall';
+import {stripUtf8Bom} from '@/utils/strip-utf8-bom';
 import {isObject} from '@/utils/type-helpers';
 
 /**
@@ -50,13 +59,19 @@ import {isObject} from '@/utils/type-helpers';
  * constant, `global` the user-level config directory, `project` the working
  * directory, `env` a `NANOCODER_*` environment variable.
  */
-export type ConfigLayerId = 'default' | 'global' | 'project' | 'env';
+export type ConfigLayerId =
+	| 'default'
+	| 'global'
+	| 'project'
+	| 'profile'
+	| 'env';
 
 /** Ascending precedence. Index into this to compare two layers. */
 const LAYER_PRECEDENCE: readonly ConfigLayerId[] = [
 	'default',
 	'global',
 	'project',
+	'profile',
 	'env',
 ];
 
@@ -116,6 +131,7 @@ export interface ConfigLayerInfo {
 export interface EffectiveConfig {
 	cwd: string;
 	configDir: string;
+	activeProfile?: string;
 	layers: ConfigLayerInfo[];
 	entries: EffectiveConfigEntry[];
 }
@@ -141,6 +157,10 @@ const SECRET_KEY_SEGMENTS = new Set([
 	'apikey',
 	'accesskey',
 	'privatekey',
+	'key',
+	'subscription',
+	'signature',
+	'sig',
 ]);
 
 /** Whether a key names a credential. See SECRET_KEY_SEGMENTS. */
@@ -170,7 +190,19 @@ export function redactValue(
 	value: unknown,
 	keyHint = '',
 ): {value: unknown; redacted: boolean} {
-	if (isSecretKey(keyHint) && !isEnvReference(value)) {
+	return redactConfigValue(value, keyHint);
+}
+
+function redactConfigValue(
+	value: unknown,
+	keyHint: string,
+	rawValue?: unknown,
+): {value: unknown; redacted: boolean} {
+	const resolvedReference =
+		typeof rawValue === 'string' &&
+		rawValue !== value &&
+		/\$\{?[A-Za-z_]/.test(rawValue);
+	if (resolvedReference || (isSecretKey(keyHint) && !isEnvReference(value))) {
 		if (value === undefined || value === null || value === '') {
 			return {value, redacted: false};
 		}
@@ -179,8 +211,24 @@ export function redactValue(
 
 	if (Array.isArray(value)) {
 		let redacted = false;
+		let secretArgument = false;
 		const mapped = value.map(item => {
-			const result = redactValue(item, keyHint);
+			const hint = secretArgument ? 'secret' : keyHint;
+			secretArgument = false;
+			if (keyHint === 'args' && hint !== 'secret' && typeof item === 'string') {
+				const equals = item.indexOf('=');
+				const flag = equals === -1 ? item : item.slice(0, equals);
+				if (flag.startsWith('-') && isSecretKey(flag)) {
+					if (equals === -1) {
+						secretArgument = true;
+						return item;
+					}
+					const result = redactConfigValue(item.slice(equals + 1), 'secret');
+					redacted ||= result.redacted;
+					return `${flag}=${result.value}`;
+				}
+			}
+			const result = redactConfigValue(item, hint);
 			redacted ||= result.redacted;
 			return result.value;
 		});
@@ -191,11 +239,45 @@ export function redactValue(
 		let redacted = false;
 		const mapped: Record<string, unknown> = {};
 		for (const [key, item] of Object.entries(value)) {
-			const result = redactValue(item, key);
+			const raw = isObject(rawValue)
+				? rawValue[key]
+				: key === 'env'
+					? value.rawEnv
+					: key === 'headers'
+						? value.rawHeaders
+						: undefined;
+			const result = redactConfigValue(item, key, raw);
 			redacted ||= result.redacted;
 			mapped[key] = result.value;
 		}
 		return {value: redacted ? mapped : value, redacted};
+	}
+
+	if (typeof value === 'string' && /^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+		try {
+			const url = new URL(value);
+			let redacted = false;
+			if (url.username || url.password) {
+				url.username = REDACTED;
+				url.password = '';
+				redacted = true;
+			}
+			for (const key of new Set(url.searchParams.keys())) {
+				if (isSecretKey(key)) {
+					url.searchParams.set(key, REDACTED);
+					redacted = true;
+				}
+			}
+			return {value: redacted ? url.toString() : value, redacted};
+		} catch {
+			// An invalid credential-bearing URL must not leak through diagnostics.
+			if (
+				value.includes('@') ||
+				/[?&][^=]*(?:key|token|secret|password|signature)=/i.test(value)
+			) {
+				return {value: REDACTED, redacted: true};
+			}
+		}
 	}
 
 	return {value, redacted: false};
@@ -205,6 +287,7 @@ interface RawLayer {
 	layer: ConfigLayerId;
 	file: ConfigFileName;
 	path: string;
+	profileModeOrigin?: string;
 	exists: boolean;
 	data: Record<string, unknown> | null;
 	error?: string;
@@ -214,7 +297,9 @@ interface RawLayer {
 function parseJsonFile(path: string): Record<string, unknown> | null {
 	if (!existsSync(path)) return null;
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+		const parsed: unknown = JSON.parse(
+			stripUtf8Bom(readFileSync(path, 'utf-8')),
+		);
 		return isObject(parsed) ? parsed : null;
 	} catch {
 		return null;
@@ -230,7 +315,9 @@ function readRawFile(
 		return {layer, file, path, exists: false, data: null};
 	}
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+		const parsed: unknown = JSON.parse(
+			stripUtf8Bom(readFileSync(path, 'utf-8')),
+		);
 		return {
 			layer,
 			file,
@@ -262,10 +349,37 @@ function readRawLayers(cwd: string, configDir: string): RawLayer[] {
 		'agents.config.json',
 		'nanocoder-preferences.json',
 	];
-	return files.flatMap(file => [
+	const layers = files.flatMap(file => [
 		readRawFile('global', file, join(configDir, file)),
 		readRawFile('project', file, join(cwd, file)),
 	]);
+
+	try {
+		const active = resolveActiveProfile(cwd);
+		if (active) {
+			const modeKey =
+				active.profile.mode !== undefined && active.profile.mode !== null
+					? 'mode'
+					: 'defaultMode';
+			const profileOrigin = active.originFile
+				? `${active.originFile} (profile ${active.name})`
+				: `profile: ${active.name}`;
+			layers.push({
+				layer: 'profile',
+				file: 'agents.config.json',
+				path: profileOrigin,
+				profileModeOrigin: active.originFile
+					? `${active.originFile} (nanocoder.profiles.${active.name}.${modeKey})`
+					: `profile: ${active.name} (nanocoder.profiles.${active.name}.${modeKey})`,
+				exists: true,
+				data: {nanocoder: active.profile},
+			});
+		}
+	} catch {
+		// Ignore if active profile resolution throws in raw reading
+	}
+
+	return layers;
 }
 
 /**
@@ -286,21 +400,6 @@ function getAt(
 				? current[segment]
 				: undefined,
 		data,
-	);
-}
-
-/** Whether `path` is an own property all the way down. See `getAt`. */
-function hasAt(
-	data: Record<string, unknown> | null,
-	path: readonly string[],
-): boolean {
-	if (path.length === 0) return data !== null;
-	const parent = getAt(data, path.slice(0, -1));
-	const last = path[path.length - 1] as string;
-	return (
-		isObject(parent) &&
-		Object.hasOwn(parent, last) &&
-		parent[last] !== undefined
 	);
 }
 
@@ -336,13 +435,20 @@ interface BlockSpec {
 	defaults?: Record<string, unknown>;
 	/** Treat the block as one value instead of flattening it into leaves. */
 	leaf?: boolean;
+	/** Skip layers whose raw value the loader would reject. */
+	accept?: (value: unknown) => boolean;
 	/** Environment variable that can override a leaf inside this block. */
 	env?: {variable: string; leaf: string};
 	/** How deep to flatten. Defaults to 2 (block field, plus one nesting). */
 	depth?: number;
+	/**
+	 * Layers allowed to supply the effective value. Omitted layers still show
+	 * up under `shadowed` so diagnostics do not hide a file the loader ignores.
+	 */
+	layers?: readonly ConfigLayerId[];
 }
 
-function blockSpecs(): BlockSpec[] {
+function blockSpecs(cwd?: string): BlockSpec[] {
 	const config = getAppConfig();
 	const agents: ConfigFileName = 'agents.config.json';
 	const preferences: ConfigFileName = 'nanocoder-preferences.json';
@@ -388,6 +494,11 @@ function blockSpecs(): BlockSpec[] {
 			effective: config.verify,
 		},
 		{
+			path: ['nanocoder', 'untrustedContent'],
+			file: agents,
+			effective: config.untrustedContent,
+		},
+		{
 			path: ['nanocoder', 'paste'],
 			file: preferences,
 			effective: config.paste,
@@ -396,13 +507,20 @@ function blockSpecs(): BlockSpec[] {
 		{
 			path: ['nanocoder', 'defaultMode'],
 			file: agents,
-			effective: loadDefaultMode(),
+			effective: loadDefaultMode(cwd),
 			leaf: true,
+			accept: value => parseDefaultMode(value) !== undefined,
 		},
 		{
 			path: ['nanocoder', 'alwaysAllow'],
 			file: agents,
 			effective: config.alwaysAllow,
+			leaf: true,
+		},
+		{
+			path: ['nanocoder', 'additionalDirectories'],
+			file: agents,
+			effective: config.additionalDirectories,
 			leaf: true,
 		},
 		{
@@ -415,6 +533,16 @@ function blockSpecs(): BlockSpec[] {
 			path: ['nanocoder', 'systemPrompt'],
 			file: agents,
 			effective: config.systemPrompt,
+		},
+		{
+			path: ['nanocoder', 'instructionFiles'],
+			file: agents,
+			// An unset value resolves to the same fallback list the prompt
+			// builder uses, so `config show` never reports a phantom empty list.
+			effective: config.instructionFiles ?? DEFAULT_INSTRUCTION_FILES,
+			leaf: true,
+			// Security: only the user-level file may choose prompt instructions.
+			layers: ['global'],
 		},
 		{
 			path: ['nanocoder', 'modeProviders'],
@@ -462,7 +590,40 @@ function blockSpecs(): BlockSpec[] {
 			effective: config.autoCommit,
 			leaf: true,
 		},
+		{
+			path: ['nanocoder', 'gitContext'],
+			file: agents,
+			effective: config.gitContext,
+			leaf: true,
+		},
+		{
+			path: ['nanocoder', 'promptLanes'],
+			file: agents,
+			effective: config.promptLanes,
+			leaf: true,
+		},
+		{
+			path: ['nanocoder', 'defaultProfile'],
+			file: agents,
+			effective: loadDefaultProfileName(cwd),
+			leaf: true,
+		},
+		{
+			path: ['nanocoder', 'profiles'],
+			file: agents,
+			effective: loadAvailableProfiles(cwd),
+			leaf: true,
+		},
 	];
+}
+
+/** Raw layers that can actually supply this block's value. */
+function candidateLayers(spec: BlockSpec, layers: RawLayer[]): RawLayer[] {
+	return layers.filter(
+		layer =>
+			layer.file === spec.file &&
+			(spec.layers === undefined || spec.layers.includes(layer.layer)),
+	);
 }
 
 /** Highest-precedence raw layer that contains the block, if any. */
@@ -470,12 +631,38 @@ function winningLayer(
 	spec: BlockSpec,
 	layers: RawLayer[],
 ): RawLayer | undefined {
-	const candidates = layers.filter(l => l.file === spec.file);
+	const candidates = candidateLayers(spec, layers);
 	for (let i = candidates.length - 1; i >= 0; i--) {
 		const layer = candidates[i] as RawLayer;
-		if (hasAt(layer.data, spec.path)) return layer;
+		const raw = rawBlockValue(layer, spec.path);
+		if (raw !== undefined && (!spec.accept || spec.accept(raw))) {
+			return layer;
+		}
 	}
 	return undefined;
+}
+
+/** Resolve a profile's mode alias without fabricating it in raw config. */
+function rawBlockValue(layer: RawLayer, path: string[]): unknown {
+	if (
+		layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+	) {
+		const profile = getAt(layer.data, ['nanocoder']);
+		if (isObject(profile)) return profile.mode ?? profile.defaultMode;
+	}
+	return getAt(layer.data, path);
+}
+
+function rawBlockOrigin(layer: RawLayer, path: string[]): string {
+	return layer.layer === 'profile' &&
+		path.length === 2 &&
+		path[0] === 'nanocoder' &&
+		path[1] === 'defaultMode'
+		? (layer.profileModeOrigin ?? layer.path)
+		: layer.path;
 }
 
 function resolveBlockEntries(
@@ -484,10 +671,19 @@ function resolveBlockEntries(
 ): EffectiveConfigEntry[] {
 	const blockKey = spec.path.join('.');
 	const winner = winningLayer(spec, layers);
-	const candidates = layers.filter(l => l.file === spec.file);
+	const candidates = candidateLayers(spec, layers);
 	const losers = candidates
-		.filter(l => hasAt(l.data, spec.path) && l !== winner)
+		.filter(l => rawBlockValue(l, spec.path) !== undefined && l !== winner)
 		.reverse();
+	const ignored =
+		spec.layers === undefined
+			? []
+			: layers.filter(
+					layer =>
+						layer.file === spec.file &&
+						!spec.layers?.includes(layer.layer) &&
+						getAt(layer.data, spec.path) !== undefined,
+				);
 
 	const envRaw = spec.env ? process.env[spec.env.variable] : undefined;
 	const envActive =
@@ -507,7 +703,8 @@ function resolveBlockEntries(
 	};
 	collect(spec.effective);
 	for (const layer of candidates) {
-		if (hasAt(layer.data, spec.path)) collect(getAt(layer.data, spec.path));
+		const raw = rawBlockValue(layer, spec.path);
+		if (raw !== undefined) collect(raw);
 	}
 
 	const leaves = spec.leaf
@@ -533,12 +730,15 @@ function resolveBlockEntries(
 
 		const shadowed: ConfigValueAt[] = [];
 		const pushRaw = (layer: RawLayer) => {
-			const raw = getAt(layer.data, [...spec.path, ...leaf.path]);
+			const raw =
+				leaf.path.length === 0
+					? rawBlockValue(layer, spec.path)
+					: getAt(layer.data, [...spec.path, ...leaf.path]);
 			if (raw === undefined) return;
 			const {value, redacted} = redactValue(raw, keyHint);
 			shadowed.push({
 				layer: layer.layer,
-				origin: layer.path,
+				origin: rawBlockOrigin(layer, spec.path),
 				value,
 				redacted,
 			});
@@ -547,7 +747,10 @@ function resolveBlockEntries(
 		// Env wins outright; the winning file (if any) becomes shadowed too.
 		const winnerSuppliesLeaf =
 			winner !== undefined &&
-			getAt(winner.data, [...spec.path, ...leaf.path]) !== undefined;
+			(leaf.path.length === 0
+				? rawBlockValue(winner, spec.path)
+				: getAt(winner.data, [...spec.path, ...leaf.path])) !== undefined &&
+			(!spec.accept || spec.accept(rawBlockValue(winner, spec.path)));
 
 		if (envActive && spec.env?.leaf === leaf.path[0]) {
 			if (winner) pushRaw(winner);
@@ -573,16 +776,18 @@ function resolveBlockEntries(
 		// built-in default is what runs, and every losing file's copy of the
 		// field is ignored — captured as shadowed either way.
 		for (const loser of losers) pushRaw(loser);
+		for (const ignoredLayer of ignored) pushRaw(ignoredLayer);
 
 		const {value, redacted} = redactValue(leaf.value, keyHint);
+
 		return {
 			key,
 			value,
 			redacted,
-			layer: winnerSuppliesLeaf
-				? ((winner as RawLayer).layer as ConfigLayerId)
-				: ('default' as const),
-			origin: winnerSuppliesLeaf ? (winner as RawLayer).path : 'built-in',
+			layer: winnerSuppliesLeaf ? winner.layer : ('default' as const),
+			origin: winnerSuppliesLeaf
+				? rawBlockOrigin(winner, spec.path)
+				: 'built-in',
 			hasDefault,
 			defaultValue,
 			shadowed,
@@ -728,7 +933,7 @@ function readEnvProviderNames(): Set<string> {
 	if (!rawData) return names;
 
 	try {
-		const parsed: unknown = JSON.parse(rawData);
+		const parsed: unknown = JSON.parse(stripUtf8Bom(rawData));
 		const list = Array.isArray(parsed)
 			? parsed
 			: (getAt(isObject(parsed) ? parsed : null, ['nanocoder', 'providers']) ??
@@ -746,7 +951,7 @@ function readEnvProviderNames(): Set<string> {
 }
 
 /**
- * Server definitions in one `.mcp.json`, keyed by name. Mirrors
+ * Raw server definitions from one layer, keyed by name. Mirrors
  * `parseMCPServers`, which only accepts the object form.
  */
 function readMcpServers(
@@ -783,7 +988,7 @@ function readEnvMcpServers(): {servers: Map<string, unknown>; origin: string} {
 	if (!rawData) return {servers: new Map(), origin};
 
 	try {
-		const parsed: unknown = JSON.parse(rawData);
+		const parsed: unknown = JSON.parse(stripUtf8Bom(rawData));
 		if (Array.isArray(parsed)) {
 			const byName = new Map<string, unknown>();
 			for (const server of parsed) {
@@ -807,8 +1012,24 @@ function resolveMcpEntries(
 	configDir: string,
 ): EffectiveConfigEntry[] {
 	const env = readEnvMcpServers();
-	// Ascending precedence, matching `mergeMCPConfigs`: env beats project
-	// beats global, and only a server of the same name is displaced.
+	// Ascending precedence, matching `mergeMCPConfigs`: env beats profile
+	// beats project beats global, and only a server of the same name is
+	// displaced.
+	let profileOrigin = `profile: unknown`;
+	let profileServers = new Map<string, unknown>();
+	try {
+		const active = resolveActiveProfile(cwd);
+		if (active) {
+			profileOrigin = active.originFile ?? `profile: ${active.name}`;
+			profileServers = readMcpServers(
+				isObject(active.profile) ? active.profile : null,
+			);
+		}
+	} catch {
+		// A removed or renamed active profile is silently ignored so config
+		// loading keeps falling back to the files instead of crashing mid-session.
+	}
+
 	const mcpLayers: Array<{
 		layer: ConfigLayerId;
 		origin: string;
@@ -824,10 +1045,11 @@ function resolveMcpEntries(
 			origin: join(cwd, '.mcp.json'),
 			servers: readMcpServers(parseJsonFile(join(cwd, '.mcp.json'))),
 		},
+		{layer: 'profile', origin: profileOrigin, servers: profileServers},
 		{layer: 'env', origin: env.origin, servers: env.servers},
 	];
 
-	return loadAllMCPConfigs().map(({server, source}) => {
+	return loadAllMCPConfigs(cwd).map(({server, source}) => {
 		const name = server.name;
 		const winnerIndex = mcpLayers.findIndex(l => l.layer === source);
 		const winner = mcpLayers[winnerIndex];
@@ -880,7 +1102,7 @@ export function resolveEffectiveConfig(options?: {
 	const rawLayers = readRawLayers(cwd, configDir);
 
 	const entries: EffectiveConfigEntry[] = [
-		...blockSpecs().flatMap(spec => resolveBlockEntries(spec, rawLayers)),
+		...blockSpecs(cwd).flatMap(spec => resolveBlockEntries(spec, rawLayers)),
 		...resolvePreferencesEntries(rawLayers),
 		...resolveProviderEntries(rawLayers),
 		...resolveMcpEntries(cwd, configDir),
@@ -910,7 +1132,14 @@ export function resolveEffectiveConfig(options?: {
 			})),
 	];
 
-	return {cwd, configDir, layers, entries};
+	let activeProfile: string | undefined;
+	try {
+		activeProfile = getActiveProfileName(cwd);
+	} catch {
+		// Ignore
+	}
+
+	return {cwd, configDir, activeProfile, layers, entries};
 }
 
 /**

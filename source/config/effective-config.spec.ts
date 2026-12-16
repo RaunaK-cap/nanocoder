@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'ava';
+import {DEFAULT_INSTRUCTION_FILES} from '@/types/config';
 import {runConfigCli} from './config-cli';
 import {
 	type EffectiveConfig,
@@ -25,6 +26,7 @@ import {
 	reloadAppConfig,
 } from './index';
 import {resetPreferencesCache} from './preferences';
+import {clearProfileCache} from './profile';
 
 console.log(`\neffective-config.spec.ts`);
 
@@ -126,6 +128,178 @@ test('unset keys resolve to the built-in default layer', t => {
 		t.true(threshold?.hasDefault);
 		t.deepEqual(threshold?.shadowed, []);
 	});
+});
+
+test("a profile's mode is reported from its actual mode key and profile layer", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {mode: 'yolo'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'yolo');
+			t.is(mode?.layer, 'profile');
+			t.true(
+				typeof mode?.origin === 'string' &&
+					mode.origin.includes('nanocoder.profiles.fast.mode'),
+			);
+		},
+	);
+});
+
+test('non-mode settings use the profile origin, not the profile mode origin', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {autoCompact: {threshold: 75}}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const threshold = entry(config, 'nanocoder.autoCompact.threshold');
+			t.is(threshold?.layer, 'profile');
+			t.true(threshold?.origin.endsWith('(profile fast)'));
+		},
+	);
+});
+
+test("a profile's legacy defaultMode key is reported as the mode origin", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					profiles: {fast: {defaultMode: 'plan'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'plan');
+			t.is(mode?.layer, 'profile');
+			t.true(mode?.origin.endsWith('nanocoder.profiles.fast.defaultMode)'));
+		},
+	);
+});
+
+test("a profile's mode outranks a project-level defaultMode", t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultMode: 'plan',
+					profiles: {fast: {mode: 'yolo'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'yolo');
+			t.is(mode?.layer, 'profile');
+			t.deepEqual(
+				mode?.shadowed.map(({layer, value}) => ({layer, value})),
+				[{layer: 'project', value: 'plan'}],
+			);
+		},
+	);
+});
+
+test('an invalid profile mode falls back to the project defaultMode', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultMode: 'plan',
+					profiles: {fast: {mode: 'bogus', defaultMode: 'yolo'}},
+					defaultProfile: 'fast',
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const mode = entry(config, 'nanocoder.defaultMode');
+			t.is(mode?.value, 'plan');
+			t.is(mode?.layer, 'project');
+			t.deepEqual(
+				mode?.shadowed.map(({layer, value}) => ({layer, value})),
+				[{layer: 'profile', value: 'bogus'}],
+			);
+			t.true(
+				mode?.shadowed[0]?.origin.endsWith(
+					'nanocoder.profiles.fast.mode)',
+				),
+			);
+		},
+	);
+});
+
+test('an invalid project defaultMode falls back to the global defaultMode', t => {
+	withFixture(
+		{
+			projectAgents: {nanocoder: {defaultMode: 'bogus'}},
+			globalAgents: {nanocoder: {defaultMode: 'architect'}},
+		},
+		() => {
+			const show = runConfigCli('show', ['nanocoder.defaultMode']);
+			t.is(show.exitCode, 0);
+			t.regex(show.output, /value\s+architect/);
+			t.regex(show.output, /layer\s+global/);
+			t.regex(show.output, /the first valid mode wins/);
+		},
+	);
+});
+
+test('profile mcpServers are shown as the profile layer', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultProfile: 'fast',
+					profiles: {
+						fast: {
+							mcpServers: {
+								'profile-server': {
+									transport: 'stdio',
+									command: 'npx',
+									args: ['-y', '@example/cli'],
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		() => {
+			const config = resolveEffectiveConfig();
+			const server = config.entries.find(
+				candidate => candidate.key === 'mcpServers.profile-server',
+			);
+			t.truthy(server, 'mcpServers.profile-server should be resolved');
+			t.is(server?.layer, 'profile');
+			t.is((server?.value as {command?: unknown})?.command, 'npx');
+			t.true(typeof server?.origin === 'string' && server.origin.includes('agents.config.json'));
+
+			const show = runConfigCli('show', ['mcpServers.profile-server']);
+			t.is(show.exitCode, 0);
+			t.regex(show.output, /layer\s+profile/);
+			t.regex(
+				show.output,
+				/environment variable wins, then the active profile/,
+			);
+		},
+	);
 });
 
 test('a project value wins and records the global value it shadows', t => {
@@ -374,6 +548,67 @@ test('redactValue leaves non-secret values untouched', t => {
 	});
 });
 
+test('redactValue removes embedded URL credentials and sensitive query values', t => {
+	const secret = 'synthetic-url-credential';
+	for (const url of [
+		`https://user:${secret}@example.test/v1?model=demo`,
+		`postgres://user:${secret}@db.test/database`,
+		`https://example.test/mcp?api_key=${secret}&api_key=second-secret&mode=demo`,
+		`https://example.test/v1?key=${secret}`,
+		`https://example.test/v1?access_token=${secret}`,
+		`https://example.test/v1?sig=${secret}`,
+		`https://user:${secret}@invalid host/`,
+	]) {
+		const result = redactValue(url, 'url');
+		t.true(result.redacted);
+		t.false(String(result.value).includes(secret));
+		t.false(String(result.value).includes('second-secret'));
+	}
+	const safe = 'https://example.test/v1?model=demo';
+	t.deepEqual(redactValue(safe, 'baseUrl'), {value: safe, redacted: false});
+});
+
+test('redactValue removes separate and equals-form secret CLI arguments', t => {
+	const args = ['-y', 'some-mcp', '--api-key', 'synthetic-arg-secret', '--token=synthetic-token', '--model', 'demo'];
+	t.deepEqual(redactValue(args, 'args'), {
+		value: ['-y', 'some-mcp', '--api-key', '<redacted>', '--token=<redacted>', '--model', 'demo'],
+		redacted: true,
+	});
+	t.is(args[3], 'synthetic-arg-secret', 'redaction must not mutate runtime config');
+	t.deepEqual(redactValue(['--api-key', '$API_KEY', '--token=${TOKEN}'], 'args'), {
+		value: ['--api-key', '$API_KEY', '--token=${TOKEN}'], redacted: false,
+	});
+});
+
+test('config diagnostics redact resolved MCP references and embedded secrets in every output mode', t => {
+	const secret = 'SYNTHETIC_DIAGNOSTIC_SECRET';
+	withFixture({
+		env: {NANOCODER_REDACTION_TEST: secret},
+		projectAgents: {nanocoder: {providers: [{name: 'demo', models: ['model'], baseUrl: 'https://example.test/v1?key=$NANOCODER_REDACTION_TEST'}]}},
+		projectMcp: {mcpServers: {
+			local: {command: 'some-mcp', args: ['--api-key', '$NANOCODER_REDACTION_TEST', `--token=${secret}`], env: {DATABASE_URL: `postgres://user:${secret}@db.test/db`, CUSTOM_VALUE: '$NANOCODER_REDACTION_TEST', LOG_LEVEL: 'debug'}},
+			remote: {transport: 'http', url: 'https://example.test/mcp?api_key=${NANOCODER_REDACTION_TEST}', headers: {'Ocp-Apim-Subscription-Key': '$NANOCODER_REDACTION_TEST', 'X-Custom': '$NANOCODER_REDACTION_TEST', Accept: 'application/json'}},
+		}},
+	}, () => {
+		const config = resolveEffectiveConfig();
+		for (const key of ['mcpServers.local', 'mcpServers.remote', 'nanocoder.providers.demo']) {
+			const found = entry(config, key);
+			t.true(found?.redacted);
+			t.false(JSON.stringify(found).includes(secret));
+		}
+		const local = entry(config, 'mcpServers.local')?.value as {env: Record<string, string>};
+		t.is(local.env.LOG_LEVEL, 'debug');
+		t.is(local.env.CUSTOM_VALUE, '<redacted>');
+		for (const command of ['show', 'list', 'diff'] as const) {
+			for (const args of [[], ['--json']]) {
+				const output = runConfigCli(command, args);
+				t.is(output.exitCode, 0);
+				t.false(output.output.includes(secret), `${command} ${args.join(' ')} must not expose secrets`);
+			}
+		}
+	});
+});
+
 test('selectOverrides returns only what the config files change', t => {
 	withFixture(
 		{
@@ -400,8 +635,8 @@ test('findEntries accepts exact keys, blocks, and the bare suffix', t => {
 
 		t.is(findEntries(config, 'nanocoder.autoCompact.threshold').length, 1);
 		t.is(findEntries(config, 'autoCompact.threshold').length, 1);
-		t.is(findEntries(config, 'nanocoder.autoCompact').length, 5);
-		t.is(findEntries(config, 'autoCompact').length, 5);
+		t.is(findEntries(config, 'nanocoder.autoCompact').length, 6);
+		t.is(findEntries(config, 'autoCompact').length, 6);
 		t.is(findEntries(config, 'no-such-key').length, 0);
 	});
 });
@@ -623,6 +858,57 @@ test('runConfigCli renders list, show, and diff', t => {
 	});
 });
 
+test('runConfigCli applies the spaced --profile form like --profile=<name>', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {
+					defaultProfile: 'pp',
+					retries: {maxEmptyTurns: 5},
+					profiles: {
+						pp: {retries: {maxEmptyTurns: 11}},
+						gp: {retries: {maxEmptyTurns: 22}},
+					},
+				},
+			},
+		},
+		() => {
+			try {
+				const spaced = runConfigCli('show', ['--profile', 'gp']);
+				t.is(spaced.exitCode, 0);
+				t.regex(spaced.output, /active profile\s+gp/);
+				t.regex(spaced.output, /nanocoder\.retries\.maxEmptyTurns \*\s+22\s+profile/);
+
+				const equals = runConfigCli('show', ['--profile=gp']);
+				t.is(equals.exitCode, 0);
+				t.regex(equals.output, /active profile\s+gp/);
+
+				for (const command of ['list', 'diff'] as const) {
+					const res = runConfigCli(command, ['--profile', 'gp']);
+					t.is(res.exitCode, 0);
+					t.regex(res.output, /active profile\s+gp/);
+				}
+
+				// A key filter before the flag must not see the profile value as
+				// another positional.
+				const scoped = runConfigCli('show', [
+					'nanocoder.retries.maxEmptyTurns',
+					'--profile',
+					'gp',
+				]);
+				t.is(scoped.exitCode, 0);
+				t.regex(scoped.output, /value\s+22/);
+
+				const missing = runConfigCli('show', ['--profile']);
+				t.is(missing.exitCode, 1);
+				t.regex(missing.output, /--profile requires a profile name/);
+			} finally {
+				clearProfileCache();
+			}
+		},
+	);
+});
+
 test('runConfigCli reports an unknown key and a bad subcommand', t => {
 	withFixture({}, () => {
 		const unknownKey = runConfigCli('show', ['nope.nope']);
@@ -725,6 +1011,7 @@ test('every key the loader reads is shown by config show (schema drift)', t => {
 					autoCommit: true,
 					autoCompact: {threshold: 80},
 					defaultMode: 'plan',
+					defaultProfile: 'fast',
 					disabledTools: ['web_search'],
 					firewall: {mode: 'strict'},
 					formatters: [{match: ['**/*.js'], command: 'echo formatted'}],
@@ -733,6 +1020,7 @@ test('every key the loader reads is shown by config show (schema drift)', t => {
 					lspServers: [{name: 'ts', command: 'tsserver', languages: ['ts']}],
 					modeProviders: {plan: {provider: 'p', model: 'm'}},
 					nanocoderTools: {webSearch: {apiKey: 'test-key'}},
+					profiles: {fast: {provider: 'p', model: 'm'}},
 					providers: [{name: 'p', models: ['m']}],
 					retries: {maxEmptyTurns: 5},
 					sandbox: true,
@@ -775,6 +1063,62 @@ test('every key the loader reads is shown by config show (schema drift)', t => {
 			t.is(notifications.length, 1);
 			t.is(notifications[0]?.key, 'preferences.notifications');
 			t.is((notifications[0]?.value as {enabled: boolean}).enabled, true);
+		},
+	);
+});
+
+test('config show reports instructionFiles from the user-level config only', t => {
+	withFixture(
+		{
+			projectAgents: {nanocoder: {instructionFiles: ['PROJECT.md']}},
+			globalAgents: {nanocoder: {instructionFiles: ['USER.md']}},
+		},
+		paths => {
+			const config = resolveEffectiveConfig();
+			const files = entry(config, 'nanocoder.instructionFiles');
+
+			t.deepEqual(files?.value, ['USER.md']);
+			t.is(files?.layer, 'global');
+			t.is(files?.origin, join(paths.configDir, 'agents.config.json'));
+			t.is(files?.shadowed.length, 1);
+			t.is(files?.shadowed[0]?.layer, 'project');
+			t.deepEqual(files?.shadowed[0]?.value, ['PROJECT.md']);
+		},
+	);
+});
+
+test('config show does not let a project instructionFiles list become effective', t => {
+	withFixture(
+		{projectAgents: {nanocoder: {instructionFiles: ['PROJECT.md']}}},
+		() => {
+			const config = resolveEffectiveConfig();
+			const files = entry(config, 'nanocoder.instructionFiles');
+
+			t.deepEqual(files?.value, [...DEFAULT_INSTRUCTION_FILES]);
+			t.is(files?.layer, 'default');
+			t.is(files?.origin, 'built-in');
+			t.is(files?.shadowed.length, 1);
+			t.is(files?.shadowed[0]?.layer, 'project');
+		},
+	);
+});
+
+test('config list reports an invalid provider entry instead of dropping it silently', t => {
+	withFixture(
+		{
+			projectAgents: {
+				nanocoder: {providers: [{models: ['m']}, {name: 'ok', models: ['m']}]},
+			},
+		},
+		() => {
+			const list = runConfigCli('list');
+			t.is(list.exitCode, 0);
+			t.true(
+				list.warnings?.some(warning =>
+					/providers\[0\] in .*agents\.config\.json has no "name"/.test(warning),
+				),
+				JSON.stringify(list.warnings),
+			);
 		},
 	);
 });

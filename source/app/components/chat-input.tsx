@@ -8,7 +8,7 @@ import {TaskListDisplay} from '@/components/task-list-display';
 import ToolConfirmation from '@/components/tool-confirmation';
 import ToolExecutionIndicator from '@/components/tool-execution-indicator';
 import {LiveCompactCounts} from '@/components/tool-result-display';
-import UserInput from '@/components/user-input';
+import UserInput, {type ComposerHandle} from '@/components/user-input';
 import {VoiceInstallPrompt} from '@/components/voice-install-prompt';
 import {useTheme} from '@/hooks/useTheme';
 import type {
@@ -64,6 +64,9 @@ export interface ChatInputProps {
 	inputDisabled: boolean;
 	onSubmittedDraft?: (draft: SubmittedInputDraft) => void;
 	restoreSubmittedDraft?: RestoredInputDraft | null;
+	onRestoreSubmittedDraftApplied?: () => void;
+	// Set while UserInput is mounted, so Ctrl+C can clear the prompt.
+	composerRef?: React.Ref<ComposerHandle>;
 	queuedMessages?: QueuedUserMessage[];
 	onQueueMessage?: (message: UserMessageQueueDraft) => void;
 	onRemoveQueuedMessage?: (id: string) => void;
@@ -150,6 +153,8 @@ export function ChatInput({
 	inputDisabled,
 	onSubmittedDraft,
 	restoreSubmittedDraft,
+	onRestoreSubmittedDraftApplied,
+	composerRef,
 	queuedMessages = [],
 	onQueueMessage,
 	onRemoveQueuedMessage,
@@ -263,6 +268,7 @@ export function ChatInput({
 						// previous request onto the new one.
 						key={pendingSubagentApproval.toolCall.id}
 						toolCall={pendingSubagentApproval.toolCall}
+						reason={pendingSubagentApproval.reason}
 						onConfirm={onSubagentToolApproval}
 						onCancel={() => onSubagentToolApproval(false)}
 					/>
@@ -273,6 +279,7 @@ export function ChatInput({
 					<ToolConfirmation
 						key={pendingToolConfirmation.toolCall.id}
 						toolCall={pendingToolConfirmation.toolCall}
+						reason={pendingToolConfirmation.reason}
 						onConfirm={onToolConfirmation}
 						onCancel={() => onToolConfirmation(false)}
 					/>
@@ -288,6 +295,7 @@ export function ChatInput({
 			) : /* User Input */
 			mcpInitialized && client ? (
 				<UserInput
+					ref={composerRef}
 					// Inline puts the transcript at column 0 (Ink's <Static>), so the
 					// prompt box drops its centring to share that left edge.
 					centered={fullscreen}
@@ -298,6 +306,7 @@ export function ChatInput({
 					}
 					onSubmittedDraft={onSubmittedDraft}
 					restoreSubmittedDraft={restoreSubmittedDraft}
+					onRestoreSubmittedDraftApplied={onRestoreSubmittedDraftApplied}
 					onQueueMessage={onQueueMessage}
 					queuedMessages={queuedMessages}
 					onRemoveQueuedMessage={onRemoveQueuedMessage}
