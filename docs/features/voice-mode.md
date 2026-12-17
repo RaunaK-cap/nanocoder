@@ -60,7 +60,9 @@ Local is the default for both directions:
 - **Text-to-speech:** Piper with the `en_US-lessac-medium` voice.
 - **Recording and playback:** SoX (`rec` and `play`).
 
-`/voice stt cloud` sends microphone audio to OpenAI's transcription endpoint (`whisper-1`), and `/voice tts cloud` sends the response text to OpenAI's speech endpoint. Both are opt-in. They only work when the current provider is OpenAI itself (named `openai`, with no `baseURL` or with `https://api.openai.com`); generic OpenAI-compatible providers such as Ollama, LM Studio or OpenRouter are refused. The provider's `apiKey` is used, falling back to `OPENAI_API_KEY`. If a cloud request fails, that request falls back to the local backend and a notice says so.
+`/voice stt cloud` sends recorded microphone audio to OpenAI's transcription endpoint (`gpt-transcribe`). `/voice tts cloud` sends the response text to OpenAI's Realtime API (`gpt-realtime-2.1-mini`) over a secure WebSocket and plays the audio after generation finishes.
+
+Both are opt-in. They only work when the current provider is OpenAI itself (named `openai`, with no `baseURL` or with `https://api.openai.com`); generic OpenAI-compatible providers such as Ollama, LM Studio or OpenRouter are refused. The provider's `apiKey` is used, falling back to `OPENAI_API_KEY`. If a cloud request fails, that request falls back to the local backend and a notice says so.
 
 ## Installing the Audio Tools
 

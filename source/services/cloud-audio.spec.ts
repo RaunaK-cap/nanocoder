@@ -1,7 +1,9 @@
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import {once} from 'node:events';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'ava';
+import test, {type ExecutionContext} from 'ava';
+import {WebSocket, WebSocketServer} from 'ws';
 import {
 	CloudAudioError,
 	CloudAudioUnsupportedError,
@@ -118,9 +120,11 @@ test('transcribeCloudAudio successfully posts to transcription endpoint and pars
 
 	let capturedUrl = '';
 	let capturedAuth = '';
+	let model: FormDataEntryValue | null = null;
 
 	const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
 		capturedUrl = String(url);
+		model = (init?.body as FormData).get('model');
 		capturedAuth = String(
 			(init?.headers as Record<string, string>)?.Authorization,
 		);
@@ -139,6 +143,7 @@ test('transcribeCloudAudio successfully posts to transcription endpoint and pars
 		t.is(text, 'transcribed speech from cloud');
 		t.is(capturedUrl, 'https://api.openai.com/v1/audio/transcriptions');
 		t.is(capturedAuth, 'Bearer sk-test-key');
+		t.is(model, 'gpt-transcribe');
 	} finally {
 		if (existsSync(tmpAudio)) unlinkSync(tmpAudio);
 	}
@@ -204,8 +209,24 @@ test('transcribeCloudAudio reports HTTP failures', async t => {
 	}
 });
 
+async function realtimeServer(t: ExecutionContext, respond: (socket: WebSocket, request: string) => void) {
+	const server = new WebSocketServer({host: '127.0.0.1', port: 0});
+	await once(server, 'listening');
+	const address = server.address();
+	if (typeof address === 'string' || !address) throw new Error('Missing server port');
+	const output = join(tmpdir(), `test-tts-${address.port}.wav`);
+	t.teardown(() => {
+		for (const client of server.clients) client.terminate();
+		server.close();
+		if (existsSync(output)) unlinkSync(output);
+	});
+	server.on('connection', socket => {
+		socket.once('message', data => respond(socket, data.toString()));
+	});
+	return {output, connect: () => new WebSocket(`ws://127.0.0.1:${address.port}`)};
+}
+
 test('synthesizeCloudSpeech successfully posts to speech endpoint and writes output file', async t => {
-	const tmpOut = join(tmpdir(), `test-tts-out-${Date.now()}.wav`);
 
 	const openaiConfig: AIProviderConfig = {
 		name: 'openai',
@@ -216,26 +237,33 @@ test('synthesizeCloudSpeech successfully posts to speech endpoint and writes out
 
 	let capturedBody = '';
 
-	const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-		capturedBody = String(init?.body);
-		return new Response(Buffer.from('synthesized audio bytes'), {
-			status: 200,
-			headers: { 'Content-Type': 'audio/wav' },
-		});
-	}) as typeof fetch;
-
-	try {
-		await synthesizeCloudSpeech('hello world', tmpOut, {
-			providerConfig: openaiConfig,
-			voice: 'echo',
-			fetchFn: mockFetch,
-		});
-
-		t.true(existsSync(tmpOut));
-		t.true(capturedBody.includes('"voice":"echo"'));
-	} finally {
-		if (existsSync(tmpOut)) unlinkSync(tmpOut);
-	}
+	const {output, connect} = await realtimeServer(t, (socket, request) => {
+		capturedBody = request;
+		for (const delta of ['AQI=', 'AwQ=']) {
+			socket.send(JSON.stringify({type: 'response.output_audio.delta', delta}));
+		}
+		socket.send(JSON.stringify({type: 'response.done', response: {status: 'completed'}}));
+	});
+	await synthesizeCloudSpeech('hello world', output, {
+		providerConfig: openaiConfig,
+		voice: 'echo',
+		connect: (url, options) => {
+			t.is(url, 'wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini');
+			t.is(options.headers?.Authorization, 'Bearer sk-test-key');
+			return connect();
+		},
+	});
+	const request = JSON.parse(capturedBody);
+	t.is(request.type, 'response.create');
+	t.is(request.response.input[0].content[0].text, 'hello world');
+	t.is(request.response.audio.output.voice, 'echo');
+	t.deepEqual(request.response.audio.output.format, {type: 'audio/pcm', rate: 24000});
+	const wav = readFileSync(output);
+	t.is(wav.toString('ascii', 0, 4), 'RIFF');
+	t.is(wav.toString('ascii', 8, 12), 'WAVE');
+	t.is(wav.readUInt32LE(24), 24000);
+	t.is(wav.readUInt32LE(40), 4);
+	t.deepEqual(wav.subarray(44), Buffer.from([1, 2, 3, 4]));
 });
 
 test('synthesizeCloudSpeech reports request failures', async t => {
@@ -249,11 +277,44 @@ test('synthesizeCloudSpeech reports request failures', async t => {
 	const err = await t.throwsAsync(
 		synthesizeCloudSpeech('hello world', join(tmpdir(), 'unused.wav'), {
 			providerConfig: openaiConfig,
-			fetchFn: (async () => {
+			connect: () => {
 				throw new Error('network unavailable');
-			}) as typeof fetch,
+			},
 		}),
 		{instanceOf: CloudAudioError},
 	);
 	t.is((err as CloudAudioError).code, 'NETWORK_ERROR');
 });
+
+for (const [scenario, code] of [
+	['early close', 'NETWORK_ERROR'],
+	['incomplete', 'API_ERROR'],
+	['error', 'API_ERROR'],
+	['abort', 'ABORTED'],
+	['timeout', 'ABORTED'],
+	['empty', 'INVALID_AUDIO'],
+] as const) {
+	test(`cloud speech never saves partial output on ${scenario}`, async t => {
+		const controller = new AbortController();
+		const {output, connect} = await realtimeServer(t, socket => {
+			if (scenario !== 'empty') {
+				socket.send(JSON.stringify({type: 'response.output_audio.delta', delta: 'AQI='}));
+			}
+			switch (scenario) {
+				case 'early close': socket.close(); break;
+				case 'abort': controller.abort(); break;
+				case 'timeout': break;
+				case 'error': socket.send(JSON.stringify({type: 'error', error: {message: 'invalid voice'}})); break;
+				default: socket.send(JSON.stringify({type: 'response.done', response: {status: scenario === 'empty' ? 'completed' : 'incomplete'}}));
+			}
+		});
+		const err = await t.throwsAsync(synthesizeCloudSpeech('hello', output, {
+			providerConfig: {name: 'openai', models: [], config: {apiKey: 'test'}},
+			connect,
+			signal: controller.signal,
+			timeoutMs: scenario === 'timeout' ? 100 : 3000,
+		}), {instanceOf: CloudAudioError});
+		t.is(err.code, code);
+		t.false(existsSync(output));
+	});
+}
